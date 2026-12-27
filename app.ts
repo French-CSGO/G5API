@@ -39,6 +39,7 @@ import {router as v2DemoRouter} from "./src/routes/v2/demoapi.js";
 import { router as v2BackupRouter } from "./src/routes/v2/backupapi.js";
 import { router as v2DemoAdminRouter } from "./src/routes/v2/demoadmin.js";
 import settingsRouter from "./src/routes/settings.js";
+import integrationsRouter from "./src/routes/integrations.js";
 import imageRouter from "./src/routes/image/image.js";
 import obsSlotsRouter from "./src/routes/obsslots.js";
 // End Route Files
@@ -205,6 +206,7 @@ app.use("/v2/demo", v2DemoRouter);
 app.use("/v2/backup", v2BackupRouter);
 app.use("/v2/demoadmin", v2DemoAdminRouter);
 app.use("/settings", settingsRouter);
+app.use("/integrations", integrationsRouter);
 app.use("/image", imageRouter);
 // END ROUTES
 

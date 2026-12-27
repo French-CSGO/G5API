@@ -7,7 +7,7 @@ import { rm } from "fs/promises";
 import path from "path";
 import { RowDataPacket } from "mysql2";
 import { db } from "./db.js";
-import { getShutdownDelay, isEnabled as pterodactylEnabled, startAndWait, stopAfterDelay } from "./pterodactyl.js";
+import { getShutdownDelay, isPterodactylServer, startAndWait, stopAfterDelay } from "./pterodactyl.js";
 import { claimServer, releaseServer, SERVER_IN_USE } from "./serverreservation.js";
 import { forgetToornamentMatch } from "./toornament.js";
 import GameServer from "../utility/serverrcon.js";
@@ -136,7 +136,7 @@ export async function moveMatchToServer(
   if (!matches.length) throw new MatchAdminError(404, "No match found.");
   const oldServerId: number | null = matches[0].server_id;
   const servers: RowDataPacket[] = await db.query(
-    "SELECT id, ip_string, port, rcon_password, pterodactyl_id FROM game_server WHERE id IN (?)",
+    "SELECT id, ip_string, port, rcon_password, pterodactyl_id, pterodactyl_panel_id FROM game_server WHERE id IN (?)",
     [[serverId, oldServerId ?? serverId]]
   );
   const newRow = servers.find((row) => row.id == serverId);
@@ -152,9 +152,7 @@ export async function moveMatchToServer(
   }
   const newServer = connect(newRow);
   try {
-    if (pterodactylEnabled() && newRow.pterodactyl_id) {
-      await startAndWait(newRow.pterodactyl_id, newRow.ip_string, newRow.port, newRow.rcon_password);
-    }
+    await startAndWait(newRow);
     const isReady: boolean = isMoving ? await newServer.isGet5Available() : await newServer.isServerAlive();
     if (!isReady) throw new Error("not ready");
     // Starting a server can take minutes: the match may have ended meanwhile.
@@ -177,10 +175,10 @@ export async function moveMatchToServer(
   // The match belongs to the new server from here on: the old one is given back whatever it answers.
   if (isMoving && oldRow) {
     await connect(oldRow).endMatchForServerMove().catch(() => false);
-    if (pterodactylEnabled() && oldRow.pterodactyl_id) {
+    if (isPterodactylServer(oldRow)) {
       // As at the end of a match: given back once stopped, so that no match starts on it meanwhile.
       const delay: number = getShutdownDelay();
-      stopAfterDelay(oldRow.pterodactyl_id, delay);
+      stopAfterDelay(oldRow, delay);
       setTimeout(() => releaseServer(oldRow.id), delay);
     } else await releaseServer(oldRow.id);
   }

@@ -18,6 +18,7 @@ import GameServer from "../../utility/serverrcon.js";
 import config from "config";
 
 import GlobalEmitter from "../../utility/emitter.js";
+import { resetMatchTalkPower } from "../../services/mapflowservices.js";
 import { announceNewMatch, updateScoreboard, sendGotvMatchEmbed } from "../../services/discord.js";
 
 import { compare } from "compare-versions";
@@ -26,7 +27,7 @@ import { MatchData } from "../../types/matches/MatchData.js";
 import { TeamData } from "../../types/teams/TeamData.js";
 import { RowDataPacket } from "mysql2";
 import { AccessMessage } from "../../types/mapstats/AccessMessage.js";
-import { startAndWait, isEnabled as pterodactylEnabled } from "../../services/pterodactyl.js";
+import { startAndWait } from "../../services/pterodactyl.js";
 import { createVetoSession } from "../../services/prevetoservice.js";
 import ConnectedPlayersService from "../../services/connectedplayers.js";
 import { getPauseStates } from "../../services/matchpause.js";
@@ -1605,18 +1606,11 @@ router.post("/", Utils.ensureAuthenticated, async (req, res, next) => {
     }
     if (!req.body[0].ignore_server) {
       let ourServerSql: string =
-        "SELECT rcon_password, ip_string, port, pterodactyl_id FROM game_server WHERE id=?";
+        "SELECT rcon_password, ip_string, port, pterodactyl_id, pterodactyl_panel_id FROM game_server WHERE id=?";
       const serveInfo: RowDataPacket[] = await db.query(ourServerSql, [req.body[0].server_id]);
 
       // If Pterodactyl is enabled and the server has a pterodactyl_id, start it and wait for readiness
-      if (pterodactylEnabled() && serveInfo[0].pterodactyl_id) {
-        await startAndWait(
-          serveInfo[0].pterodactyl_id,
-          serveInfo[0].ip_string,
-          serveInfo[0].port,
-          serveInfo[0].rcon_password
-        );
-      }
+      await startAndWait(serveInfo[0]);
 
       const newServer: GameServer = new GameServer(
         serveInfo[0].ip_string,
@@ -1930,6 +1924,7 @@ router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
       ) {
         // The match is over whatever the game server answers, so always give the server back.
         if (matchRow[0].server_id != null) await releaseServer(matchRow[0].server_id);
+        await resetMatchTalkPower(matchRow[0].id);
         if (serverConn != null && await serverConn.endGet5Match()) {
           sql = "UPDATE `match` SET plugin_version = ? WHERE id = ?";
           let get5Version: string = await serverConn.getGet5Version();

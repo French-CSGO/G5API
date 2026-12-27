@@ -11,6 +11,7 @@ import {db} from "../../services/db.js";
 
 import { MatchAdminError, moveMatchToServer } from "../../services/matchadmin.js";
 
+import { resetMatchTalkPower } from "../../services/mapflowservices.js";
 import { releaseServer } from "../../services/serverreservation.js";
 
 import Utils from "../../utility/utils.js";
@@ -119,7 +120,6 @@ router.get(
             "UPDATE map_stats SET ? WHERE match_id=? AND map_number=0";
         }
         let matchSql: string = "UPDATE `match` SET ? WHERE id=?";
-        let serverUpdateSql: string = "UPDATE game_server SET in_use=0 WHERE id=?";
         if (!mapStat.length) {
           mapStatId = await db.query(mapStatSql, [newStatStmt]);
         }
@@ -132,7 +132,8 @@ router.get(
           matchUpdateStmt,
           req.params.match_id,
         ]);
-        await db.query(serverUpdateSql, [matchRow[0].server_id]);
+        await releaseServer(matchRow[0].server_id);
+        await resetMatchTalkPower(req.params.match_id);
         if (matchRow[0].is_pug != null && matchRow[0].is_pug == 1) {
           await Utils.updatePugStats(
               req.params.match_id,
@@ -237,7 +238,6 @@ router.get(
             "UPDATE map_stats SET ? WHERE match_id=? AND map_number=0";
         }
         let matchSql: string = "UPDATE `match` SET ? WHERE id=?";
-        let serverUpdateSql: string = "UPDATE game_server SET in_use=0 WHERE id=?";
         if (!mapStat.length) {
           await db.query(mapStatSql, [newStatStmt]);
         }
@@ -250,7 +250,8 @@ router.get(
           matchUpdateStmt,
           req.params.match_id,
         ]);
-        await db.query(serverUpdateSql, [matchRow[0].server_id]);
+        await releaseServer(matchRow[0].server_id);
+        await resetMatchTalkPower(req.params.match_id);
         // Let the server cancel the match first, or attempt to?
         if (matchRow[0].server_id != null) {
           let serverUpdate: GameServer = await getGameServer(req.params.match_id);

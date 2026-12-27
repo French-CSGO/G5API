@@ -10,7 +10,15 @@
 - **Changement de serveur** : `POST /matches/:id/backup/remote` sans `backup_file` charge le match depuis le début ; un serveur Pterodactyl est démarré avant, et l'ancien est arrêté
 - **Utilisateurs** : création (`POST /users/new`) et suppression (`DELETE /users/:id`) par un super admin ; les saisons, serveurs, équipes et matchs d'un utilisateur supprimé passent au super admin qui le supprime
 
+- **TeamSpeak** : serveurs TeamSpeak réglés par les super admins (`/integrations/teamspeak/servers`), puis un serveur et un salon par équipe (`/integrations/teamspeak/teams/:id`). Le talk power demandé change avec `channeladdperm`, qui ne notifie personne, à la place de `channeledit`, et revient à la normale à la fin ou à l'annulation du match. Les anciens `ts_server` / `ts_channel_id` des équipes sont repris ; **le mot de passe est à saisir dans le panel**
+- **Pterodactyl** : plusieurs panels (`/integrations/pterodactyl/panels`), choisi pour chaque serveur (`pterodactyl_panel_id`). Le panel des paramètres est repris au démarrage, et sa clé est maintenant chiffrée
+- **DatHost** : location d'un serveur pour un match (`POST /integrations/dathost/servers`, admins), avec le dernier MatchZy ; il est supprimé 10 minutes après le match (réglable), ou au bout d'une heure sans match
+- **Discord** : salons par saison (`/seasons/:id/discord`) pour le lancement, le suivi et les résultats, en plus des salons globaux : ID d'un salon ou URL d'un webhook
+- **Thème** : `PUT /users/preferences` enregistre le thème du compte (`system`, `light`, `dark`)
+
 ### Security
+- **TeamSpeak** : le mot de passe n'est plus dans le code ; les adresses des serveurs ne sont plus données par `GET /teams`, et `ts_server` / `ts_channel_id` ne sont plus acceptés par `POST` et `PUT /teams`
+- **Pterodactyl** : seuls les admins peuvent lier un serveur de jeu à un panel
 - **Matchs** : un match sans serveur ne peut plus être modifié ou supprimé par n'importe quel utilisateur connecté
 - **Sessions** : les rôles sont relus à chaque requête ; un rôle retiré ou un compte supprimé prend effet tout de suite
 - **Utilisateurs** : seul un super admin peut donner ou retirer les rôles (`admin`, `super_admin`, `cast`) ; un admin ne peut plus modifier un super admin ; une requête mêlant l'`id` d'un compte et le `steam_id` d'un autre est refusée
@@ -18,6 +26,7 @@
 - **Démos** : l'ancien endpoint d'upload vérifie le nom de fichier enregistré avant d'écrire sur le disque
 
 ### Fixes
+- **Pterodactyl** : le délai d'arrêt par défaut était de 83 heures au lieu de 5 minutes ; un serveur peut de nouveau être délié de son panel
 - **Toornament / Challonge** : un match nul n'est plus donné gagné à l'équipe 2 ; un match arrêté avant la fin n'envoie plus de résultat
 - **Toornament** : les scores vont à la rencontre d'où vient le match, même si les deux équipes se rencontrent plusieurs fois ; envois dans l'ordre et sans données répétées
 - **Suppression d'un match** : supprime aussi les vetos, statistiques détaillées, historique, démos et backups

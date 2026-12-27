@@ -441,6 +441,34 @@ router.delete("/:user_id", Utils.ensureAuthenticated, async (req, res) => {
  *       500:
  *         $ref: '#/components/responses/Error'
  */
+/**
+ * @swagger
+ *
+ * /users/preferences:
+ *   put:
+ *     description: Saves the theme of the logged-in user (system, light or dark). Null for the one of the browser.
+ *     tags: [users]
+ *     responses:
+ *       200:
+ *         description: Saved.
+ *       400:
+ *         description: Unknown theme.
+ */
+router.put("/preferences", Utils.ensureAuthenticated, async (req, res) => {
+  try {
+    const theme: unknown = req.body?.theme ?? null;
+    if (theme !== null && !["system", "light", "dark"].includes(theme as string)) {
+      res.status(400).json({ message: "Unknown theme." });
+      return;
+    }
+    await db.query("UPDATE user SET theme = ? WHERE id = ?", [theme, req.user!.id]);
+    res.json({ message: "Preferences saved.", theme });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ message: (err as Error).toString() });
+  }
+});
+
 router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
   try {
     let userToBeUpdated: RowDataPacket[] = await db.query(

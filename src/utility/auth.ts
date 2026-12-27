@@ -20,10 +20,10 @@ passport.serializeUser((user, done) => {
 // The roles are read again at every request: a deleted user is logged out, and a role that was removed no longer applies.
 passport.deserializeUser(async (obj: any, done) => {
   try {
-    const rows = await db.query("SELECT admin, super_admin, cast FROM user WHERE id = ?", [obj?.id ?? null]);
+    const rows = await db.query("SELECT admin, super_admin, cast, theme FROM user WHERE id = ?", [obj?.id ?? null]);
     if (!rows.length) return done(null, false);
-    const { admin, super_admin, cast } = rows[0];
-    done(null, { ...obj, admin, super_admin, cast: cast || 0 });
+    const { admin, super_admin, cast, theme } = rows[0];
+    done(null, { ...obj, admin, super_admin, cast: cast || 0, theme });
   } catch (err) {
     done(err);
   }

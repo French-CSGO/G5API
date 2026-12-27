@@ -76,6 +76,61 @@ function normalizeRoleName(s: string): string {
   return s.replace(/[^\p{L}\p{N}\s\-]/gu, "").trim().toLowerCase();
 }
 
+const WEBHOOK_PREFIX = "https://discord.com/api/webhooks/";
+/** Name of a target for the logs, without the token of a webhook. */
+const targetLabel = (target: string): string => target.split("/").slice(0, 6).join("/");
+const isWebhook = (target: string): boolean => target.startsWith(WEBHOOK_PREFIX);
+
+/** A webhook may notify everyone: the name of a team must not. */
+const NO_MENTIONS = { allowed_mentions: { parse: [] } };
+
+async function callWebhook(url: string, method: "POST" | "PATCH", body: object): Promise<any> {
+  const response = await fetch(url, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  // The URL holds the token of the webhook: it stays out of the message.
+  if (!response.ok) throw Object.assign(new Error(`webhook: HTTP ${response.status}`), { status: response.status });
+  return response.status === 204 ? null : response.json();
+}
+
+// ─── Channels of the seasons ──────────────────────────────────────────────────
+
+/** What a season can announce in channels of its own, in addition to the global ones. */
+export const SEASON_CHANNELS = ["announce", "live", "results"] as const;
+export type SeasonChannel = (typeof SEASON_CHANNELS)[number];
+
+/** Reads a channel: the ID of one the bot can write in, or the URL of a webhook. Null when empty.
+ * Only the addresses of Discord are accepted, as the API sends requests to them. */
+export function parseChannel(value: unknown): string | null {
+  const channel = String(value ?? "").trim();
+  if (!channel || /^\d{17,20}$/.test(channel)) return channel || null;
+  const webhook = channel.match(/^https:\/\/(?:(?:canary|ptb)\.)?discord(?:app)?\.com\/api\/webhooks\/(\d{17,20}\/[\w-]+)$/);
+  if (!webhook) throw new Error("Expected a channel ID or the URL of a Discord webhook.");
+  return WEBHOOK_PREFIX + webhook[1];
+}
+
+/** Adds the channel of the season of a match to the global ones. */
+async function withSeasonChannel(channels: string[], matchId: number | string, kind: SeasonChannel): Promise<string[]> {
+  const rows: RowDataPacket[] = await db.query(
+    `SELECT sd.${kind} AS channel FROM \`match\` m JOIN season_discord sd ON sd.season_id = m.season_id WHERE m.id = ?`,
+    [matchId]
+  );
+  return rows[0]?.channel ? [...new Set([...channels, rows[0].channel])] : channels;
+}
+
+/** Sends a test message, and throws if Discord refuses it. */
+export async function sendSeasonTest(channel: string, seasonName: string): Promise<void> {
+  const content = `✅ Test — ${seasonName}`;
+  if (isWebhook(channel)) {
+    await callWebhook(channel, "POST", { content, ...NO_MENTIONS });
+    return;
+  }
+  if (!client?.isReady()) throw new Error("The Discord bot is not connected.");
+  await ((await client.channels.fetch(channel)) as TextChannel).send({ content });
+}
+
 // Supporte channel ID (bot) et webhook URL — pour les types one-shot
 // `content` est envoyé en dehors de l'embed : Discord ne notifie les mentions
 // (<@id>, <@&roleId>) que si elles sont dans le texte du message, jamais
@@ -83,19 +138,15 @@ function normalizeRoleName(s: string): string {
 async function sendEmbedToTargets(targets: string[], embed: EmbedBuilder, content?: string): Promise<void> {
   for (const target of targets) {
     try {
-      if (target.startsWith("https://discord.com/api/webhooks/")) {
-        await fetch(target, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ content, embeds: [embed.toJSON()] }),
-        });
+      if (isWebhook(target)) {
+        await callWebhook(target, "POST", { content, embeds: [embed.toJSON()] });
       } else {
         if (!client?.isReady()) continue;
         const ch = await client.channels.fetch(target) as TextChannel;
         await ch.send({ content, embeds: [embed] });
       }
     } catch (err) {
-      console.error(`Discord sendEmbedToTargets [${target.slice(0, 60)}]:`, (err as Error).message);
+      console.error(`Discord sendEmbedToTargets [${targetLabel(target)}]:`, (err as Error).message);
     }
   }
 }
@@ -139,6 +190,9 @@ async function getToornamentToken(): Promise<string | null> {
 // ─── Init ─────────────────────────────────────────────────────────────────────
 
 export async function initDiscord(): Promise<void> {
+  // The webhooks of the seasons work without the bot.
+  GlobalEmitter.on("matchUpdate", updateScoreboard);
+  GlobalEmitter.on("mapStatUpdate", updateScoreboard);
   if (!isDiscordEnabled()) return;
   try {
     const token: string = getSetting("discord.token");
@@ -291,8 +345,6 @@ export async function initDiscord(): Promise<void> {
 
     await client.login(token);
 
-    GlobalEmitter.on("matchUpdate", updateScoreboard);
-    GlobalEmitter.on("mapStatUpdate", updateScoreboard);
     GlobalEmitter.on("matchUpdate", updateSchedule);
   } catch (err) {
     console.error("Discord init failed:", (err as Error).message);
@@ -303,17 +355,6 @@ export async function initDiscord(): Promise<void> {
 
 export async function announceNewMatch(matchId: number): Promise<void> {
   if (!isDiscordEnabled()) return;
-  const channelIds = getChannelsOrDefault("discord.channels.announce");
-  if (!channelIds.length) {
-    console.warn(
-      `Discord announceNewMatch: no channel configured (discord.channels.announce / discord.channels.default), match ${matchId} not announced.`
-    );
-    return;
-  }
-  if (!client?.isReady()) {
-    console.warn(`Discord announceNewMatch: client not ready, match ${matchId} not announced.`);
-    return;
-  }
   try {
     const sql =
       "SELECT m.team1_string, m.team2_string, gs.ip_string, gs.port " +
@@ -324,26 +365,41 @@ export async function announceNewMatch(matchId: number): Promise<void> {
       return;
     }
 
+    const targets = await withSeasonChannel(getChannelsOrDefault("discord.channels.announce"), matchId, "announce");
+    if (!targets.length) {
+      console.warn(
+        `Discord announceNewMatch: no channel configured (discord.channels.announce / discord.channels.default / season), match ${matchId} not announced.`
+      );
+      return;
+    }
+
     const match = rows[0];
     const serverIP = match.ip_string ? `${match.ip_string}:${match.port}` : "N/A";
     const time = new Date().toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Paris" });
 
-    for (const channelId of channelIds) {
+    const buildText = (t1: string, t2: string): string =>
+      `🎮 **Match lancé :** ${t1} vs ${t2}\n🕒 Heure de début : \`${time}\`\n🖥️ IP : \`connect ${serverIP}\``;
+
+    for (const target of targets) {
       try {
-        const channel = await client.channels.fetch(channelId) as TextChannel;
+        if (isWebhook(target)) {
+          await callWebhook(target, "POST", { content: buildText(`**${match.team1_string}**`, `**${match.team2_string}**`), ...NO_MENTIONS });
+          continue;
+        }
+        if (!client?.isReady()) {
+          console.warn(`Discord announceNewMatch: client not ready, match ${matchId} not announced in ${target}.`);
+          continue;
+        }
+        const channel = await client.channels.fetch(target) as TextChannel;
         const guild = channel.guild;
         const getRoleMention = (name: string) => {
           const norm = normalizeRoleName(name);
           const role = guild.roles.cache.find(r => normalizeRoleName(r.name) === norm);
           return role ? `<@&${role.id}>` : `**${name}**`;
         };
-        const t1 = getRoleMention(match.team1_string);
-        const t2 = getRoleMention(match.team2_string);
-        await channel.send(
-          `🎮 **Match lancé :** ${t1} vs ${t2}\n🕒 Heure de début : \`${time}\`\n🖥️ IP : \`connect ${serverIP}\``
-        );
+        await channel.send(buildText(getRoleMention(match.team1_string), getRoleMention(match.team2_string)));
       } catch (err) {
-        console.error(`Discord announceNewMatch [${channelId}]:`, (err as Error).message);
+        console.error(`Discord announceNewMatch [${targetLabel(target)}]:`, (err as Error).message);
       }
     }
   } catch (err) {
@@ -353,94 +409,139 @@ export async function announceNewMatch(matchId: number): Promise<void> {
 
 // ─── Suivi des matchs (Scoreboard) ───────────────────────────────────────────
 
-export async function updateScoreboard(): Promise<void> {
-  const channelIds = getChannels("discord.channels.scoreboard");
-  if (!client?.isReady() || !channelIds.length) return;
-  try {
-    const matchSql =
-      "SELECT m.id, m.team1_string, m.team2_string, m.team1_score, m.team2_score, " +
-      "m.pending_veto, gs.ip_string, gs.port " +
-      "FROM `match` m LEFT JOIN game_server gs ON m.server_id = gs.id " +
-      "WHERE m.end_time IS NULL AND m.cancelled = 0 ORDER BY m.id ASC";
-    const matches: RowDataPacket[] = await db.query(matchSql, []);
+/** Text of the matches being played, of one season or of all of them. */
+async function buildScoreboard(seasonId?: number): Promise<string> {
+  const bySeason = seasonId ? " AND m.season_id = ?" : "";
+  const params = seasonId ? [seasonId] : [];
+  const matchSql =
+    "SELECT m.id, m.team1_string, m.team2_string, m.team1_score, m.team2_score, " +
+    "m.pending_veto, gs.ip_string, gs.port " +
+    "FROM `match` m LEFT JOIN game_server gs ON m.server_id = gs.id " +
+    `WHERE m.end_time IS NULL AND m.cancelled = 0${bySeason} ORDER BY m.id ASC`;
+  const matches: RowDataPacket[] = await db.query(matchSql, params);
 
-    const recentSql =
-      "SELECT m.id, m.team1_string, m.team2_string, m.team1_score, m.team2_score " +
-      "FROM `match` m " +
-      "WHERE m.end_time IS NOT NULL AND m.cancelled = 0 " +
-      "AND m.end_time >= NOW() - INTERVAL 5 MINUTE ORDER BY m.end_time DESC";
-    const recentMatches: RowDataPacket[] = await db.query(recentSql, []);
+  const recentSql =
+    "SELECT m.id, m.team1_string, m.team2_string, m.team1_score, m.team2_score " +
+    "FROM `match` m " +
+    "WHERE m.end_time IS NOT NULL AND m.cancelled = 0 " +
+    `AND m.end_time >= NOW() - INTERVAL 5 MINUTE${bySeason} ORDER BY m.end_time DESC`;
+  const recentMatches: RowDataPacket[] = await db.query(recentSql, params);
 
-    let content = "";
-    if (matches.length === 0) {
-      content = "🟡 Aucun match en cours actuellement.";
-    } else {
-      for (const match of matches) {
-        if (match.pending_veto) {
-          content +=
-            `• **${match.team1_string}** vs **${match.team2_string}**` +
-            ` | 🗳️ Véto en cours...\n\n`;
-          continue;
-        }
-        const serverIP = match.ip_string ? `${match.ip_string}:${match.port}` : "N/A";
-        const mapSql =
-          "SELECT map_name, team1_score, team2_score FROM map_stats WHERE match_id = ? ORDER BY id ASC";
-        const maps: RowDataPacket[] = await db.query(mapSql, [match.id]);
-        const mapsFormatted = maps
-          .map(m => ` | \`${m.map_name}\` : ${m.team1_score}-${m.team2_score}`)
-          .join("");
+  let content = "";
+  if (matches.length === 0) {
+    content = "🟡 Aucun match en cours actuellement.";
+  } else {
+    for (const match of matches) {
+      if (match.pending_veto) {
         content +=
           `• **${match.team1_string}** vs **${match.team2_string}**` +
-          ` | Série: **${match.team1_score}-${match.team2_score}**` +
-          ` | 🖥️ \`connect ${serverIP}\`` +
-          `${mapsFormatted}\n\n`;
+          ` | 🗳️ Véto en cours...\n\n`;
+        continue;
       }
+      const serverIP = match.ip_string ? `${match.ip_string}:${match.port}` : "N/A";
+      const mapSql =
+        "SELECT map_name, team1_score, team2_score FROM map_stats WHERE match_id = ? ORDER BY id ASC";
+      const maps: RowDataPacket[] = await db.query(mapSql, [match.id]);
+      const mapsFormatted = maps
+        .map(m => ` | \`${m.map_name}\` : ${m.team1_score}-${m.team2_score}`)
+        .join("");
+      content +=
+        `• **${match.team1_string}** vs **${match.team2_string}**` +
+        ` | Série: **${match.team1_score}-${match.team2_score}**` +
+        ` | 🖥️ \`connect ${serverIP}\`` +
+        `${mapsFormatted}\n\n`;
     }
+  }
 
-    if (recentMatches.length > 0) {
-      content = content.trimEnd();
-      content += `\n\n**Terminés récemment**\n`;
-      for (const m of recentMatches) {
-        const winner = m.team1_score > m.team2_score ? m.team1_string
-          : m.team2_score > m.team1_score ? m.team2_string : null;
-        content += `✅ **${m.team1_string}** ${m.team1_score}–${m.team2_score} **${m.team2_string}**`;
-        if (winner) content += ` | Victoire **${winner}**`;
-        content += `\n`;
-      }
+  if (recentMatches.length > 0) {
+    content = content.trimEnd();
+    content += `\n\n**Terminés récemment**\n`;
+    for (const m of recentMatches) {
+      const winner = m.team1_score > m.team2_score ? m.team1_string
+        : m.team2_score > m.team1_score ? m.team2_string : null;
+      content += `✅ **${m.team1_string}** ${m.team1_score}–${m.team2_score} **${m.team2_string}**`;
+      if (winner) content += ` | Victoire **${winner}**`;
+      content += `\n`;
     }
+  }
+  // Discord refuses longer messages.
+  return content.slice(0, 2000);
+}
 
+/** Edits the message of a channel, or sends a new one if it was deleted. Returns its ID. */
+async function publishMessage(target: string, existing: string, content: string): Promise<string> {
+  const webhook = isWebhook(target);
+  const channel = webhook ? null : ((await client!.channels.fetch(target)) as TextChannel);
+  if (existing !== "0") {
+    try {
+      if (webhook) await callWebhook(`${target}/messages/${existing}`, "PATCH", { content, ...NO_MENTIONS });
+      else await (await channel!.messages.fetch(existing)).edit(content);
+      return existing;
+    } catch (err: any) {
+      // Transient error (network, DNS...): the message is kept for the next update.
+      if (err?.code !== 10008 && err?.status !== 404) throw err;
+    }
+  }
+  return webhook ? (await callWebhook(`${target}?wait=true`, "POST", { content, ...NO_MENTIONS })).id : (await channel!.send(content)).id;
+}
+
+/** Last text shown for each season, not to send the same one again. */
+const seasonScoreboards: Map<number, string> = new Map();
+
+async function publishScoreboards(): Promise<void> {
+  const channelIds = client?.isReady() ? getChannels("discord.channels.scoreboard") : [];
+  if (channelIds.length) {
+    const content = await buildScoreboard();
     for (const channelId of channelIds) {
       try {
-        const ch = await client.channels.fetch(channelId) as TextChannel;
         const existing = getMsgId("scoreboard", channelId);
-        let newId: string;
-        if (existing === "0") {
-          const msg = await ch.send(content);
-          newId = msg.id;
-        } else {
-          try {
-            const msg = await ch.messages.fetch(existing);
-            await msg.edit(content);
-            newId = existing;
-          } catch (fetchErr: any) {
-            if (fetchErr?.code === 10008) {
-              // Message deleted — send a new one
-              const msg = await ch.send(content);
-              newId = msg.id;
-            } else {
-              // Transient error (network, DNS...) — keep existing ID, skip update
-              newId = existing;
-            }
-          }
-        }
+        const newId = await publishMessage(channelId, existing, content);
         if (newId !== existing) await saveMsgId("scoreboard", channelId, newId);
       } catch (err) {
         console.error(`Discord updateScoreboard [${channelId}]:`, (err as Error).message);
       }
     }
-  } catch (err) {
-    console.error("Discord updateScoreboard error:", (err as Error).message);
   }
+
+  const seasons: RowDataPacket[] = await db.query(
+    "SELECT season_id, live FROM season_discord WHERE live IS NOT NULL"
+  );
+  for (const { season_id: seasonId, live } of seasons) {
+    if (!isWebhook(live) && !client?.isReady()) continue;
+    try {
+      const content = await buildScoreboard(seasonId);
+      if (seasonScoreboards.get(seasonId) === live + content) continue;
+      const key = `discord.msgid.season.${seasonId}`;
+      const existing = getSetting(key) || "0";
+      const newId = await publishMessage(live, existing, content);
+      if (newId !== existing) await setSetting(key, newId);
+      seasonScoreboards.set(seasonId, live + content);
+    } catch (err) {
+      console.error(`Discord updateScoreboard [season ${seasonId}]:`, (err as Error).message);
+    }
+  }
+}
+
+let scoreboardUpdate: Promise<void> | null = null;
+let isScoreboardStale = false;
+
+/** Updates the followed matches. One update at a time: two of them would each send a new message. */
+export async function updateScoreboard(): Promise<void> {
+  if (!isDiscordEnabled()) return;
+  isScoreboardStale = true;
+  scoreboardUpdate ??= (async () => {
+    try {
+      while (isScoreboardStale) {
+        isScoreboardStale = false;
+        await publishScoreboards();
+      }
+    } catch (err) {
+      console.error("Discord updateScoreboard error:", (err as Error).message);
+    } finally {
+      scoreboardUpdate = null;
+    }
+  })();
+  await scoreboardUpdate;
 }
 
 // ─── Match à Lancer (Schedule) ────────────────────────────────────────────────
@@ -727,7 +828,10 @@ export async function sendMapResultEvent(data: {
       { name: "Vainqueur", value: data.winnerName ?? "Match nul", inline: true }
     )
     .setTimestamp();
-  await sendEmbedToTargets(getChannels("discord.channels.default"), embed);
+  await sendEmbedToTargets(
+    await withSeasonChannel(getChannels("discord.channels.default"), data.matchid, "results"),
+    embed
+  );
 }
 
 export async function sendSeriesResultEvent(data: {
@@ -754,7 +858,10 @@ export async function sendSeriesResultEvent(data: {
       { name: "Vainqueur", value: data.winnerName ?? "Match nul", inline: true }
     )
     .setTimestamp();
-  await sendEmbedToTargets(getChannels("discord.channels.default"), embed);
+  await sendEmbedToTargets(
+    await withSeasonChannel(getChannels("discord.channels.default"), data.matchid, "results"),
+    embed
+  );
 }
 
 // ─── Veto Finish ──────────────────────────────────────────────────────────────
@@ -795,7 +902,10 @@ export async function sendVetoCompleteEmbed(matchId: number): Promise<void> {
       .setDescription(desc)
       .setTimestamp();
 
-    await sendEmbedToTargets(getChannelsOrDefault("discord.channels.veto"), embed);
+    await sendEmbedToTargets(
+      await withSeasonChannel(getChannelsOrDefault("discord.channels.veto"), matchId, "announce"),
+      embed
+    );
   } catch (err) {
     console.error("Discord sendVetoCompleteEmbed error:", (err as Error).message);
   }
@@ -825,7 +935,10 @@ export async function sendDemoReadyEmbed(data: {
         { name: "File", value: `\`${data.demoFile}\``, inline: false }
       )
       .setTimestamp();
-    await sendEmbedToTargets(getChannelsOrDefault("discord.channels.demo"), embed);
+    await sendEmbedToTargets(
+      await withSeasonChannel(getChannelsOrDefault("discord.channels.demo"), data.matchId, "results"),
+      embed
+    );
   } catch (err) {
     console.error("Discord sendDemoReadyEmbed error:", (err as Error).message);
   }

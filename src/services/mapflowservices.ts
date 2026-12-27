@@ -4,7 +4,7 @@
  * @requires db
  */
 import { db } from "./db.js";
-import { TeamSpeak } from "ts3-nodejs-library";
+import { setMatchTalkPower, TS_POWER } from "./teamspeak.js";
 
 /**
  * @const
@@ -31,13 +31,6 @@ import update_challonge_match, { mark_challonge_match_underway } from "./challon
 import { sendPauseEvent } from "./discord.js";
 import config from "config";
 
-// ── TeamSpeak talk power levels ────────────────────────────────────────────
-const TS_POWER = {
-  LIVE:   45, // round en cours (post-freeze)
-  FREEZE: 35, // entre les rounds / pause tactique
-  TECH:   55, // pause technique ou admin
-} as const;
-
 // ── CS2 round constants ────────────────────────────────────────────────────
 /** Last regulation round (MR12) */
 const REG_ROUNDS = 24;
@@ -49,67 +42,16 @@ const OT_LEN = 6;
 const roundLiveState = new Map<string, boolean>();
 
 /** Pending TS talk power changes deferred until freeze time (round end) */
-interface PendingTsChange {
-  team1Id?: number;
-  team2Id?: number;
-  power: number;
+const pendingTalkPower = new Map<string, number>();
+
+/** The match is over: its teams can talk again, whatever the state it stopped in. */
+export async function resetMatchTalkPower(matchId: number | string): Promise<void> {
+  roundLiveState.delete(String(matchId));
+  pendingTalkPower.delete(String(matchId));
+  await setMatchTalkPower(matchId, TS_POWER.FREEZE);
 }
-const pendingTalkPower = new Map<string, PendingTsChange>();
 
 class MapFlowService {
-  // ── Helpers ──────────────────────────────────────────────────────────────
-
-  /**
-   * Sets both teams' TS channel talk power for a given match.
-   * Silently ignores teams without TS configured.
-   */
-  private static async setTsMatchTeams(matchId: string, power: number): Promise<void> {
-    try {
-      const matchInfo: RowDataPacket[] = await db.query(
-        "SELECT team1_id, team2_id FROM `match` WHERE id = ?",
-        [matchId]
-      );
-      if (!matchInfo.length) return;
-      const [t1, t2] = await Promise.all([
-        db.query("SELECT ts_server, ts_channel_id FROM team WHERE id = ?", [matchInfo[0].team1_id]),
-        db.query("SELECT ts_server, ts_channel_id FROM team WHERE id = ?", [matchInfo[0].team2_id]),
-      ]);
-      await Promise.all([
-        MapFlowService.setTsChannelTalkPower(t1[0], power),
-        MapFlowService.setTsChannelTalkPower(t2[0], power),
-      ]);
-    } catch (e) {
-      console.error("[TS3] setTsMatchTeams error:", (e as Error).message);
-    }
-  }
-
-  /**
-   * Connects to a TeamSpeak server and sets a channel's needed talk power.
-   * The ts_server format is "host:queryport" (e.g. "nuc1.infra.local:10011").
-   */
-  private static async setTsChannelTalkPower(
-    tsRow: RowDataPacket | undefined,
-    talkPower: number
-  ): Promise<void> {
-    if (!tsRow || !tsRow.ts_server || !tsRow.ts_channel_id) return;
-    const [host, portStr] = String(tsRow.ts_server).split(":");
-    const queryport = parseInt(portStr || "10011");
-    const serverport = queryport - 30;
-    const ts3 = await TeamSpeak.connect({
-      host,
-      queryport,
-      serverport,
-      username: "serveradmin",
-      password: "80048821",
-      nickname: "G5API",
-    });
-    try {
-      await ts3.channelEdit(tsRow.ts_channel_id, { channel_needed_talk_power: talkPower });
-    } finally {
-      await ts3.quit();
-    }
-  }
-
   // ── Map / series flow ─────────────────────────────────────────────────────
 
   /**
@@ -202,7 +144,7 @@ class MapFlowService {
       await clearPause(event.matchid);
 
       // TS: freeze time starting → FREEZE power
-      await MapFlowService.setTsMatchTeams(String(event.matchid), TS_POWER.FREEZE);
+      await setMatchTalkPower(String(event.matchid), TS_POWER.FREEZE);
 
       // Mark Challonge match as underway when the first map goes live.
       console.log(`[Challonge] OnGoingLive matchid=${event.matchid} map_number=${event.map_number}`);
@@ -591,9 +533,9 @@ class MapFlowService {
       const pending = pendingTalkPower.get(matchKey);
       if (pending) {
         pendingTalkPower.delete(matchKey);
-        await MapFlowService.setTsMatchTeams(matchKey, pending.power);
+        await setMatchTalkPower(matchKey, pending);
       } else {
-        await MapFlowService.setTsMatchTeams(matchKey, TS_POWER.FREEZE);
+        await setMatchTalkPower(matchKey, TS_POWER.FREEZE);
       }
 
       return res.status(200).send({ message: "Success" });
@@ -623,7 +565,7 @@ class MapFlowService {
     const matchKey = String(event.matchid);
     roundLiveState.set(matchKey, false);
     // TS: stay at FREEZE (explicit, in case of backup restore)
-    await MapFlowService.setTsMatchTeams(matchKey, TS_POWER.FREEZE);
+    await setMatchTalkPower(matchKey, TS_POWER.FREEZE);
 
     if (mapStatInfo[0]?.round_restored) {
       sqlString =
@@ -651,7 +593,7 @@ class MapFlowService {
     const matchKey = String(event.matchid);
     roundLiveState.set(matchKey, true);
     // TS: round is live
-    await MapFlowService.setTsMatchTeams(matchKey, TS_POWER.LIVE);
+    await setMatchTalkPower(matchKey, TS_POWER.LIVE);
     return res.status(200).send({ message: "Success" });
   }
 
@@ -696,20 +638,16 @@ class MapFlowService {
         if (isLive) {
           console.log(`[TS3] ${isTactical ? "Tactical" : "Technical/Admin"} pause requested during live round - deferring TS talk power change until round end.`)
           // Round en cours : différer jusqu'au round end
-          pendingTalkPower.set(matchKey, {
-            team1Id: matchInfo[0].team1_id,
-            team2Id: matchInfo[0].team2_id,
-            power: targetPower,
-          });
+          pendingTalkPower.set(matchKey, targetPower);
         } else {
           // En freeze time : appliquer immédiatement
-          await MapFlowService.setTsMatchTeams(matchKey, targetPower);
+          await setMatchTalkPower(matchKey, targetPower);
         }
       } else {
         // Unpause : annuler tout différé et restaurer l'état courant
         pendingTalkPower.delete(matchKey);
         const power = roundLiveState.get(matchKey) === true ? TS_POWER.LIVE : TS_POWER.FREEZE;
-        await MapFlowService.setTsMatchTeams(matchKey, power);
+        await setMatchTalkPower(matchKey, power);
       }
     } catch (tsErr) {
       console.error("[TS3] Erreur gestion talk power:", (tsErr as Error).message);

@@ -4,7 +4,7 @@
  * description: Express API router for seasons in get5.
  */
 
-import { Router } from "express";
+import { NextFunction, Request, Response, Router } from "express";
 
 import fetch from "node-fetch";
 
@@ -23,7 +23,8 @@ import { ToornamentParticipant } from "../types/toornament/ToornamentParticipant
 import { ToornamentTokenResponse } from "../types/toornament/ToornamentTokenResponse.js";
 import { ToornamentMatch } from "../types/toornament/ToornamentMatch.js";
 
-import { getSetting } from "../services/settings.js";
+import { getSetting, getSettingBool } from "../services/settings.js";
+import { parseChannel, SEASON_CHANNELS, sendSeasonTest, updateScoreboard } from "../services/discord.js";
 import { importParticipants } from "../services/teamimport.js";
 import { maxMapsFromFormat } from "../services/toornament.js";
 import {
@@ -2130,6 +2131,97 @@ router.get("/:season_id/challonge/matches/:challonge_match_id/prefill", Utils.en
   } catch (err) {
     console.error(err);
     res.status(500).json({ message: (err as Error).toString() });
+  }
+});
+
+/** Channels of the season, for the admins only: the URL of a webhook is enough to write in its channel. */
+const checkDiscordAccess = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  if (!req.user || !Utils.adminCheck(req.user)) {
+    res.status(403).json({ message: "User is not authorized to perform action." });
+    return;
+  }
+  const seasons: RowDataPacket[] = await db.query("SELECT name FROM season WHERE id = ?", [req.params.season_id]);
+  if (!seasons.length) {
+    res.status(404).json({ message: "No season found." });
+    return;
+  }
+  res.locals.seasonName = seasons[0].name;
+  next();
+};
+
+/**
+ * @swagger
+ *
+ * /seasons/:season_id/discord:
+ *   get:
+ *     description: Discord channels of the season (announce, live, results). Admins only.
+ *     tags: [seasons]
+ *     responses:
+ *       200:
+ *         description: "{ announce, live, results, enabled }"
+ *   put:
+ *     description: >
+ *       Sets the Discord channels of the season, used in addition to the global ones. Each is the ID of a channel, the URL of a
+ *       webhook, or null.
+ *     tags: [seasons]
+ * /seasons/:season_id/discord/test:
+ *   post:
+ *     description: Sends a test message to a channel or a webhook (channel).
+ *     tags: [seasons]
+ */
+router.get("/:season_id/discord", Utils.ensureAuthenticated, checkDiscordAccess, async (req, res) => {
+  try {
+    const rows: RowDataPacket[] = await db.query(
+      "SELECT announce, live, results FROM season_discord WHERE season_id = ?",
+      [req.params.season_id]
+    );
+    res.json({ announce: null, live: null, results: null, ...rows[0], enabled: getSettingBool("discord.enabled") });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ message: (err as Error).toString() });
+  }
+});
+
+router.put("/:season_id/discord", Utils.ensureAuthenticated, checkDiscordAccess, async (req, res) => {
+  try {
+    const channels: Record<string, string | null> = {};
+    for (const kind of SEASON_CHANNELS) {
+      try {
+        channels[kind] = parseChannel(req.body?.[kind]);
+      } catch (err) {
+        res.status(400).json({ message: (err as Error).message, field: kind });
+        return;
+      }
+    }
+    await db.query("INSERT INTO season_discord SET ? ON DUPLICATE KEY UPDATE ?", [
+      { season_id: req.params.season_id, ...channels },
+      channels
+    ]);
+    updateScoreboard();
+    res.json({ message: "Saved." });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ message: (err as Error).toString() });
+  }
+});
+
+router.post("/:season_id/discord/test", Utils.ensureAuthenticated, checkDiscordAccess, async (req, res) => {
+  let channel: string | null;
+  try {
+    channel = parseChannel(req.body?.channel);
+  } catch (err) {
+    res.status(400).json({ message: (err as Error).message });
+    return;
+  }
+  if (!channel) {
+    res.status(400).json({ message: "No channel." });
+    return;
+  }
+  try {
+    await sendSeasonTest(channel, res.locals.seasonName);
+    res.json({ message: "Sent." });
+  } catch (err) {
+    res.status(502).json({ message: (err as Error).message });
   }
 });
 
