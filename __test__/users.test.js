@@ -1,10 +1,17 @@
 import { agent } from 'supertest';
 import app from '../app.js'
+import { db } from '../src/services/db.js';
+import Utils from '../src/utility/utils.js';
 const request = agent(app);
 let adminCheck = 0;
 
 describe("Test the user routes", () => {
   beforeAll(async () => {
+    // Roles are stored in the database only: the first user needs them before logging in.
+    await db.query(
+      "INSERT INTO user (steam_id, name, admin, super_admin, api_key) VALUES (?, ?, 1, 1, ?)",
+      ['76561198025644194', 'Phlex', Utils.encrypt('test')]
+    );
     await request.get('/auth/steam/return')
       .expect(302);
       return;

@@ -5,6 +5,7 @@ import { QueueDescriptor } from "../types/queues/QueueDescriptor.js";
 import { QueueItem } from "../types/queues/QueueItem.js";
 import { createClient } from "redis";
 import { db } from "./db.js";
+import { claimServer, releaseServer } from "./serverreservation.js";
 import GameServer from "../utility/serverrcon.js";
 import GlobalEmitter from "../utility/emitter.js";
 import { generate } from "randomstring";
@@ -213,7 +214,11 @@ export class QueueService {
 
     // Try each available server
     for (const cand of candidates) {
+      // Reserved before it is started: starting a server can take minutes.
+      let isClaimed: boolean = false;
       try {
+        isClaimed = await claimServer(cand.id);
+        if (!isClaimed) continue;
         if (pterodactylEnabled() && cand.pterodactyl_id) {
           (GlobalEmitter as any).emit("queue:starting", { slug });
           await startAndWait(cand.pterodactyl_id, cand.ip_string, cand.port, cand.rcon_password);
@@ -227,7 +232,10 @@ export class QueueService {
 
         const alive = await newServer.isServerAlive();
         const get5av = await newServer.isGet5Available().catch(() => false);
-        if (!alive || !get5av) continue;
+        if (!alive || !get5av) {
+          await releaseServer(cand.id);
+          continue;
+        }
 
         const insertSet = await db.buildUpdateStatement({
           ...baseMatch,
@@ -247,10 +255,6 @@ export class QueueService {
             [cvarValues]
           );
         }
-
-        await db.query("UPDATE game_server SET in_use = 1 WHERE id = ?", [
-          cand.id,
-        ]);
 
         try {
           const get5Version: string = await newServer.getGet5Version();
@@ -314,6 +318,7 @@ export class QueueService {
           continue;
         }
       } catch {
+        if (isClaimed) await releaseServer(cand.id);
         continue;
       }
     }

@@ -9,6 +9,8 @@ const router = Router();
 
 import {db} from "../../services/db.js";
 
+import { claimServer, releaseServer, SERVER_IN_USE } from "../../services/serverreservation.js";
+
 import Utils from "../../utility/utils.js";
 
 import GameServer from "../../utility/serverrcon.js";
@@ -1208,6 +1210,10 @@ router.post(
         const newServerRow: RowDataPacket[] = await db.query(newServerInfo, [
           newServerId
         ]);
+        if (!newServerRow[0]) {
+          res.status(404).json({ message: "Server not found." });
+          return;
+        }
         // Check to see if new server row matches for access purposes.
         if (req.user && !Utils.adminCheck(req.user)) {
           if (newServerRow[0].user_id != req.user.id && !newServerRow[0].public_server) {
@@ -1235,20 +1241,23 @@ router.post(
           return;
         }
 
+        // 1. Reserve server B, before anything changes on server A.
+        const isMoving: boolean = oldServerId !== newServerId;
+        if (isMoving && !(await claimServer(newServerId))) {
+          res.status(409).json(SERVER_IN_USE);
+          return;
+        }
+
         try {
-          // 1. End match on server A + set in_use = 0.
-          if (oldServerId && oldServerId !== newServerId) {
+          // 2. End match on server A. It stays reserved until server B has the match.
+          if (oldServerId && isMoving) {
             try {
               let oldServer: GameServer = await getGameServer(req.params.match_id);
-              await oldServer.endGet5Match();
+              await oldServer.endMatchForServerMove();
             } catch (_) {
               // Best-effort: continue even if old server is unreachable.
             }
-            await db.query("UPDATE game_server SET in_use = 0 WHERE id = ?", [oldServerId]);
           }
-
-          // 2. Set server B in_use = 1.
-          await db.query("UPDATE game_server SET in_use = 1 WHERE id = ?", [newServerId]);
 
           // 3. Send get5_loadbackup_url to server B.
           await serverUpdate.restoreBackupFromURL(
@@ -1257,11 +1266,13 @@ router.post(
 
           // 4. Update match server_id.
           await db.query("UPDATE `match` SET server_id = ? WHERE id = ?", [newServerId, req.params.match_id]);
+          if (oldServerId && isMoving) await releaseServer(oldServerId);
 
           res.json({
             message: `Backup ${safeConfigName} successfully restored on server ${newServerId}.`
           });
         } catch (err) {
+          if (isMoving) await releaseServer(newServerId);
           res.status(500).json({ message: "Error on game server.", response: err });
         } finally {
           return;

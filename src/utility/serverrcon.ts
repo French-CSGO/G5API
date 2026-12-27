@@ -221,13 +221,33 @@ class ServerRcon {
       if (process.env.NODE_ENV === "test") {
         return false;
       }
-      let loadMatchResponse = await this.execute("get5_endmatch");
-      if (loadMatchResponse) return false;
-      return true;
+      const endMatchResponse: string = await this.execute("get5_endmatch");
+      // The plugin may print its end of match messages: only an unknown command is a failure.
+      return !/Unknown command/i.test(endMatchResponse ?? "");
     } catch (err) {
       console.error("RCON error on ending match: " + (err as Error).toString());
       return false;
     }
+  }
+
+  /**
+   * Ends the match on this server because it moves to another one. The server first gets an
+   * invalid API key for its events, so that a series_end sent on the way out is refused and
+   * does not end the match in the API. The API key of the match itself does not change.
+   * @function
+   * @returns True if we succeed, false otherwise.
+   */
+  async endMatchForServerMove(): Promise<boolean> {
+    try {
+      if (process.env.NODE_ENV === "test") {
+        return false;
+      }
+      await this.execute(`get5_remote_log_header_value "moved-${Date.now().toString(36)}"`);
+    } catch (err) {
+      console.error("RCON error on ending match for a server move: " + (err as Error).toString());
+      return false;
+    }
+    return this.endGet5Match();
   }
 
   /**

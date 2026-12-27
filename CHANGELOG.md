@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased]
+
+### Security
+- **Utilisateurs** : seul un super admin peut donner ou retirer les rôles (`admin`, `super_admin`, `cast`) ; un admin ne peut plus modifier un super admin ; une requête mêlant l'`id` d'un compte et le `steam_id` d'un autre est refusée
+- **Clés API** : une clé quelconque n'est plus acceptée pour un match inexistant ; comparaison en temps constant
+- **Démos** : l'ancien endpoint d'upload vérifie le nom de fichier enregistré avant d'écrire sur le disque
+
+### Fixes
+- **Serveurs** : réservation atomique, deux matchs ne peuvent plus prendre le même serveur ; réponse `409` avec le code `SERVER_IN_USE` (auparavant `401`)
+- **Serveurs** : le serveur est toujours libéré à la fin, au forfait ou à l'annulation d'un match, même s'il ne répond pas
+- **Changement de serveur** : le nouveau serveur est vérifié avant d'arrêter l'ancien, et le `series_end` de l'ancien serveur ne termine plus le match
+- **Import Challonge / Toornament** : réimporter un tournoi ne duplique plus les équipes
+- **Démos** : le nom enregistré correspond au fichier écrit sur le disque (noms avec espaces)
+- **Tests** : la connexion simulée fonctionne de nouveau ; ajout de `yarn test:security`
+
 ## [2.2.0] - 2026-03-07
 
 ### Features

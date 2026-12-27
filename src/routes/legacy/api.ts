@@ -221,7 +221,7 @@ router.post("/:match_id/finish", basicRateLimit, async (req, res, next) => {
     // Throw error if wrong.
     // Special edge case for cancelled matches on remote server.
     // DO NOT throw error, just do nothing and report back we're finalized.
-    if (matchValues[0].api_key.localeCompare(keyCheck(req)) !== 0)
+    if (!Utils.secretsMatch(keyCheck(req), matchValues[0]?.api_key))
       throw "Not a correct API Key.";
     if (matchFinalized == true) {
       res.status(200).send({ message: "Match already finalized" });
@@ -1167,7 +1167,7 @@ router.put(
       // SO therefore we cannot use this, but need to check when the map is finished
       // and compare based on that if we kick out or not.
       // await check_api_key(matchValues[0].api_key, apiKey, false);
-      if (matchValues[0].api_key.localeCompare(apiKey) !== 0)
+      if (!Utils.secretsMatch(apiKey, matchValues[0]?.api_key))
         throw "Not a correct API Key.";
 
       sql =
@@ -1186,12 +1186,19 @@ router.put(
         return;
       }
 
-      zip.file(mapStatValues[0].demoFile.replace(".zip", "") + ".dem", req.body, { binary: true });
+      // Older rows were written before file names were checked, so never trust the name on record.
+      const demoFile: string = mapStatValues[0].demoFile ?? "";
+      if (!/^[\w\-. ]+\.zip$/.test(demoFile)) {
+        res.status(400).json({ message: "Invalid demo file name on record." });
+        return;
+      }
+
+      zip.file(demoFile.replace(".zip", "") + ".dem", req.body, { binary: true });
       zip
         .generateAsync({ type: "nodebuffer", compression: "DEFLATE" })
         .then((buf) => {
           writeFile(
-            "public/demos/" + mapStatValues[0].demoFile,
+            "public/demos/" + demoFile,
       // @ts-ignore
             buf,
             "binary",
@@ -1713,7 +1720,7 @@ router.put(
  * @param {number} match_finished - Whether the match is finished or not.
  */
 async function check_api_key(match_api_key: string, given_api_key: string, match_finished: boolean) {
-  if (match_api_key.localeCompare(given_api_key) !== 0)
+  if (!Utils.secretsMatch(given_api_key, match_api_key))
     throw "Not a correct API Key.";
   if (match_finished == true) throw "Match is already finalized.";
   return;

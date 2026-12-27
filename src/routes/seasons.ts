@@ -24,6 +24,7 @@ import { ToornamentTokenResponse } from "../types/toornament/ToornamentTokenResp
 import { ToornamentMatch } from "../types/toornament/ToornamentMatch.js";
 
 import { getSetting } from "../services/settings.js";
+import { importParticipants } from "../services/teamimport.js";
 import { maxMapsFromFormat } from "../services/toornament.js";
 import {
   CHALLONGE_V2_BASE,
@@ -729,14 +730,7 @@ router.post("/challonge", Utils.ensureAuthenticated, async (req, res, next) => {
         if (partResp.ok) {
           const partBody: any = await partResp.json();
           const participants: any[] = Array.isArray(partBody?.data) ? partBody.data : [];
-          if (participants.length > 0) {
-            sqlString = "INSERT INTO team (user_id, name, tag, challonge_team_id, public_team) VALUES ?";
-            const teamArray: Array<Array<any>> = participants.map((item: any) => {
-              const p = parseV2Participant(item);
-              return [req.user!.id, p.name.substring(0, 40), p.name.substring(0, 40), p.id, 1];
-            });
-            await db.query(sqlString, [teamArray]);
-          }
+          await importParticipants(req.user!.id, participants.map((item: any) => parseV2Participant(item)), true);
         }
       }
 
@@ -842,18 +836,8 @@ async function handleToornamentImport(tournamentId: string, userId: number, reqB
     }
   }
 
-  if (allParticipants.length > 0) {
-    const sqlTeams = "INSERT INTO team (user_id, name, tag, challonge_team_id) VALUES ?";
-    const teamArray = allParticipants.map(p => [
-      userId,
-      p.name.substring(0, 40),
-      p.name.substring(0, 40),
-      p.id 
-    ]);
-
-    await db.query(sqlTeams, [teamArray]);
-    console.log(`${allParticipants.length} participants importés.`);
-  }
+  const importedCount: number = await importParticipants(userId, allParticipants, false);
+  console.log(`${importedCount}/${allParticipants.length} participants importés.`);
 }
   
   return {
