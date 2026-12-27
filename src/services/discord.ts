@@ -77,15 +77,40 @@ function normalizeRoleName(s: string): string {
 }
 
 const WEBHOOK_PREFIX = "https://discord.com/api/webhooks/";
+const DISCORD_WEBHOOK_HOSTS = new Set([
+  "discord.com",
+  "ptb.discord.com",
+  "canary.discord.com",
+  "discordapp.com",
+  "ptb.discordapp.com",
+  "canary.discordapp.com",
+]);
+const DISCORD_WEBHOOK_PATH_RE = /^\/api\/webhooks\/(\d{17,20}\/[\w-]+)$/;
 /** Name of a target for the logs, without the token of a webhook. */
 const targetLabel = (target: string): string => target.split("/").slice(0, 6).join("/");
 const isWebhook = (target: string): boolean => target.startsWith(WEBHOOK_PREFIX);
+
+function normalizeWebhookUrl(url: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error("Expected a valid Discord webhook URL.");
+  }
+  if (parsed.protocol !== "https:" || !DISCORD_WEBHOOK_HOSTS.has(parsed.hostname)) {
+    throw new Error("Expected a Discord webhook URL.");
+  }
+  const webhook = parsed.pathname.match(DISCORD_WEBHOOK_PATH_RE);
+  if (!webhook) throw new Error("Expected a Discord webhook URL.");
+  return WEBHOOK_PREFIX + webhook[1];
+}
 
 /** A webhook may notify everyone: the name of a team must not. */
 const NO_MENTIONS = { allowed_mentions: { parse: [] } };
 
 async function callWebhook(url: string, method: "POST" | "PATCH", body: object): Promise<any> {
-  const response = await fetch(url, {
+  const safeUrl = normalizeWebhookUrl(url);
+  const response = await fetch(safeUrl, {
     method,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
