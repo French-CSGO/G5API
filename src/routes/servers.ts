@@ -15,8 +15,7 @@ import GameServer from "../utility/serverrcon.js";
 import Utils from "../utility/utils.js";
 import { RowDataPacket } from "mysql2";
 import { GameServerObject } from "../types/servers/GameServerObject.js";
-import fetch from "node-fetch";
-import { getSetting, getSettingBool } from "../services/settings.js";
+import { isEnabled, listPanelServers, PterodactylServer } from "../services/pterodactyl.js";
 
 /**
  * @swagger
@@ -98,10 +97,10 @@ router.get("/", Utils.ensureAuthenticated, async (req, res, next) => {
     let sql: string;
     if (req.user && Utils.superAdminCheck(req.user)) {
       sql =
-        "SELECT gs.id, gs.in_use, gs.ip_string, gs.ip_cast, gs.port, gs.rcon_password, gs.display_name, gs.public_server, usr.name, usr.id as user_id, gs.flag, gs.gotv_port, gs.pterodactyl_id FROM game_server gs, user usr WHERE usr.id = gs.user_id ORDER BY SUBSTRING_INDEX(gs.display_name, ' ', 1), CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(gs.display_name, ' ', -1), '.', 1) AS UNSIGNED), CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(gs.display_name, '.', -1), ' ', 1) AS UNSIGNED)";
+        "SELECT gs.id, gs.in_use, gs.ip_string, gs.ip_cast, gs.port, gs.rcon_password, gs.display_name, gs.public_server, usr.name, usr.id as user_id, gs.flag, gs.gotv_port, gs.pterodactyl_id, gs.pterodactyl_panel_id, gs.dathost_id FROM game_server gs, user usr WHERE usr.id = gs.user_id ORDER BY SUBSTRING_INDEX(gs.display_name, ' ', 1), CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(gs.display_name, ' ', -1), '.', 1) AS UNSIGNED), CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(gs.display_name, '.', -1), ' ', 1) AS UNSIGNED)";
     } else if (req.user && Utils.adminCheck(req.user)) {
       sql =
-        "SELECT gs.id, gs.in_use, gs.display_name, gs.ip_string, gs.ip_cast, gs.port, gs.public_server, usr.name, usr.id as user_id, gs.flag, gs.gotv_port, gs.pterodactyl_id FROM game_server gs, user usr WHERE usr.id = gs.user_id ORDER BY SUBSTRING_INDEX(gs.display_name, ' ', 1), CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(gs.display_name, ' ', -1), '.', 1) AS UNSIGNED), CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(gs.display_name, '.', -1), ' ', 1) AS UNSIGNED)";
+        "SELECT gs.id, gs.in_use, gs.display_name, gs.ip_string, gs.ip_cast, gs.port, gs.public_server, usr.name, usr.id as user_id, gs.flag, gs.gotv_port, gs.pterodactyl_id, gs.pterodactyl_panel_id, gs.dathost_id FROM game_server gs, user usr WHERE usr.id = gs.user_id ORDER BY SUBSTRING_INDEX(gs.display_name, ' ', 1), CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(gs.display_name, ' ', -1), '.', 1) AS UNSIGNED), CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(gs.display_name, '.', -1), ' ', 1) AS UNSIGNED)";
     } else {
       sql =
         "SELECT gs.id, gs.in_use, gs.display_name, usr.name, gs.public_server, gs.flag FROM game_server gs, user usr WHERE gs.public_server=1 AND usr.id = gs.user_id ORDER BY SUBSTRING_INDEX(gs.display_name, ' ', 1), CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(gs.display_name, ' ', -1), '.', 1) AS UNSIGNED), CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(gs.display_name, '.', -1), ' ', 1) AS UNSIGNED)";
@@ -151,53 +150,20 @@ router.get("/pterodactyl-list", Utils.ensureAuthenticated, async (req, res, next
       res.status(403).json({ message: "User is not authorized to perform action." });
       return;
     }
-    const enabled = getSettingBool("pterodactyl.enabled");
-    if (!enabled) {
+    if (!isEnabled()) {
       res.status(503).json({ message: "Pterodactyl integration is not enabled." });
       return;
     }
-    const url: string = getSetting("pterodactyl.url").replace(/\/$/, "");
-    const apiKey: string = getSetting("pterodactyl.apiKey");
-
-    let servers: any[] = [];
-    let nextPage: string | null = `${url}/api/client?per_page=100`;
-    while (nextPage) {
-      const resp = await fetch(nextPage, {
-        headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json" },
-      });
-      if (!resp.ok) {
-        res.status(502).json({ message: `Pterodactyl API error: HTTP ${resp.status}` });
-        return;
-      }
-      const data: any = await resp.json();
-      servers = servers.concat(
-        (data.data || []).map((s: any) => ({
-          identifier:  s.attributes?.identifier,
-          name:        s.attributes?.name,
-          description: s.attributes?.description,
-        }))
-      );
-      nextPage = data.meta?.pagination?.links?.next || null;
+    const panels: RowDataPacket[] = await db.query("SELECT * FROM pterodactyl_panel ORDER BY name");
+    const results = await Promise.allSettled(panels.map(listPanelServers));
+    const servers: PterodactylServer[] = results.flatMap((r) => (r.status === "fulfilled" ? r.value : []));
+    const failed = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
+    // One panel that does not answer must not hide the servers of the others.
+    if (failed) console.error(failed.reason);
+    if (failed && !servers.length) {
+      res.status(502).json({ message: failed.reason.message });
+      return;
     }
-
-    // Fetch live status for each server in parallel
-    const headers = { Authorization: `Bearer ${apiKey}`, Accept: "application/json" };
-    await Promise.all(
-      servers.map(async (s) => {
-        try {
-          const r = await fetch(`${url}/api/client/servers/${s.identifier}/resources`, { headers });
-          if (r.ok) {
-            const d: any = await r.json();
-            s.status = d.attributes?.current_state ?? "unknown";
-          } else {
-            s.status = "unknown";
-          }
-        } catch {
-          s.status = "unknown";
-        }
-      })
-    );
-
     res.json({ servers });
   } catch (err) {
     console.error(err);
@@ -251,13 +217,13 @@ router.get("/available", Utils.ensureAuthenticated, async (req, res, next) => {
     let servers: RowDataPacket[];
     if (req.user && Utils.superAdminCheck(req.user)) {
       sql =
-        "SELECT gs.id, gs.ip_string, gs.ip_cast, gs.port, gs.rcon_password, gs.display_name, gs.public_server, usr.name, usr.id as user_id, gs.flag, gs.gotv_port, gs.pterodactyl_id FROM game_server gs, user usr WHERE usr.id = gs.user_id AND gs.in_use=0 ORDER BY SUBSTRING_INDEX(gs.display_name, ' ', 1), CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(gs.display_name, ' ', -1), '.', 1) AS UNSIGNED), CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(gs.display_name, '.', -1), ' ', 1) AS UNSIGNED)";
+        "SELECT gs.id, gs.ip_string, gs.ip_cast, gs.port, gs.rcon_password, gs.display_name, gs.public_server, usr.name, usr.id as user_id, gs.flag, gs.gotv_port, gs.pterodactyl_id, gs.pterodactyl_panel_id, gs.dathost_id FROM game_server gs, user usr WHERE usr.id = gs.user_id AND gs.in_use=0 ORDER BY SUBSTRING_INDEX(gs.display_name, ' ', 1), CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(gs.display_name, ' ', -1), '.', 1) AS UNSIGNED), CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(gs.display_name, '.', -1), ' ', 1) AS UNSIGNED)";
     } else if (req.user && Utils.adminCheck(req.user)) {
       sql =
-        "SELECT gs.id, gs.display_name, gs.ip_string, gs.ip_cast, gs.port, gs.public_server, usr.name, usr.id as user_id, gs.flag, gs.gotv_port, gs.pterodactyl_id FROM game_server gs, user usr WHERE usr.id = gs.user_id AND gs.in_use=0 ORDER BY SUBSTRING_INDEX(gs.display_name, ' ', 1), CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(gs.display_name, ' ', -1), '.', 1) AS UNSIGNED), CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(gs.display_name, '.', -1), ' ', 1) AS UNSIGNED)";
+        "SELECT gs.id, gs.display_name, gs.ip_string, gs.ip_cast, gs.port, gs.public_server, usr.name, usr.id as user_id, gs.flag, gs.gotv_port, gs.pterodactyl_id, gs.pterodactyl_panel_id, gs.dathost_id FROM game_server gs, user usr WHERE usr.id = gs.user_id AND gs.in_use=0 ORDER BY SUBSTRING_INDEX(gs.display_name, ' ', 1), CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(gs.display_name, ' ', -1), '.', 1) AS UNSIGNED), CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(gs.display_name, '.', -1), ' ', 1) AS UNSIGNED)";
     } else if (req.user) {
       sql =
-        "SELECT gs.id, gs.display_name, gs.ip_string, gs.ip_cast, gs.port, gs.public_server, usr.name, usr.id as user_id, gs.flag, gs.gotv_port, gs.pterodactyl_id FROM game_server gs, user usr WHERE usr.id = gs.user_id AND (gs.public_server=1 OR gs.user_id = ?) AND gs.in_use=0 ORDER BY SUBSTRING_INDEX(gs.display_name, ' ', 1), CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(gs.display_name, ' ', -1), '.', 1) AS UNSIGNED), CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(gs.display_name, '.', -1), ' ', 1) AS UNSIGNED)";
+        "SELECT gs.id, gs.display_name, gs.ip_string, gs.ip_cast, gs.port, gs.public_server, usr.name, usr.id as user_id, gs.flag, gs.gotv_port, gs.pterodactyl_id, gs.pterodactyl_panel_id, gs.dathost_id FROM game_server gs, user usr WHERE usr.id = gs.user_id AND (gs.public_server=1 OR gs.user_id = ?) AND gs.in_use=0 ORDER BY SUBSTRING_INDEX(gs.display_name, ' ', 1), CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(gs.display_name, ' ', -1), '.', 1) AS UNSIGNED), CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(gs.display_name, '.', -1), ' ', 1) AS UNSIGNED)";
     } else {
       sql =
         "SELECT gs.id, gs.display_name, usr.name, usr.id as user_id, gs.flag FROM game_server gs, user usr WHERE gs.public_server=1 AND usr.id = gs.user_id AND gs.in_use=0 ORDER BY SUBSTRING_INDEX(gs.display_name, ' ', 1), CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(gs.display_name, ' ', -1), '.', 1) AS UNSIGNED), CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(gs.display_name, '.', -1), ' ', 1) AS UNSIGNED)";
@@ -307,7 +273,7 @@ router.get("/myservers", Utils.ensureAuthenticated, async (req, res, next) => {
   try {
     // Check if admin, if they are use this query.
     let sql: string =
-      "SELECT gs.id, gs.in_use, gs.ip_string, gs.port, gs.rcon_password, gs.display_name, gs.public_server, usr.name, usr.id as user_id, gs.flag, gs.gotv_port, gs.pterodactyl_id FROM game_server gs, user usr WHERE usr.id = gs.user_id AND usr.id=? ORDER BY SUBSTRING_INDEX(gs.display_name, ' ', 1), CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(gs.display_name, ' ', -1), '.', 1) AS UNSIGNED), CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(gs.display_name, '.', -1), ' ', 1) AS UNSIGNED)";
+      "SELECT gs.id, gs.in_use, gs.ip_string, gs.port, gs.rcon_password, gs.display_name, gs.public_server, usr.name, usr.id as user_id, gs.flag, gs.gotv_port, gs.pterodactyl_id, gs.pterodactyl_panel_id, gs.dathost_id FROM game_server gs, user usr WHERE usr.id = gs.user_id AND usr.id=? ORDER BY SUBSTRING_INDEX(gs.display_name, ' ', 1), CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(gs.display_name, ' ', -1), '.', 1) AS UNSIGNED), CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(gs.display_name, '.', -1), ' ', 1) AS UNSIGNED)";
     let servers: RowDataPacket[] = await db.query(sql, [req.user?.id]);
     for (let serverRow of servers) {
       serverRow.rcon_password = Utils.decrypt(serverRow.rcon_password);
@@ -358,11 +324,11 @@ router.get("/:server_id", async (req, res, next) => {
     let server: RowDataPacket[];
     if (req.user && Utils.superAdminCheck(req.user)) {
       sql =
-        "SELECT gs.id, gs.in_use, gs.ip_string, gs.port, gs.rcon_password, gs.display_name, gs.public_server, usr.name, gs.flag, gs.gotv_port, gs.pterodactyl_id FROM game_server gs, user usr WHERE usr.id = gs.user_id AND gs.id = ?";
+        "SELECT gs.id, gs.in_use, gs.ip_string, gs.port, gs.rcon_password, gs.display_name, gs.public_server, usr.name, gs.flag, gs.gotv_port, gs.pterodactyl_id, gs.pterodactyl_panel_id, gs.dathost_id FROM game_server gs, user usr WHERE usr.id = gs.user_id AND gs.id = ?";
       server = await db.query(sql, [serverID]);
     } else if (req.user) {
       sql =
-        "SELECT gs.id, gs.in_use, gs.ip_string, gs.port, gs.rcon_password, gs.display_name, gs.public_server, usr.name, gs.flag, gs.gotv_port, gs.pterodactyl_id FROM game_server gs, user usr WHERE usr.id = gs.user_id AND gs.id = ? AND usr.id = ?";
+        "SELECT gs.id, gs.in_use, gs.ip_string, gs.port, gs.rcon_password, gs.display_name, gs.public_server, usr.name, gs.flag, gs.gotv_port, gs.pterodactyl_id, gs.pterodactyl_panel_id, gs.dathost_id FROM game_server gs, user usr WHERE usr.id = gs.user_id AND gs.id = ? AND usr.id = ?";
       server = await db.query(sql, [serverID, req.user.id]);
     } else {
       server = [];
@@ -508,9 +474,11 @@ router.post("/", Utils.ensureAuthenticated, async (req, res, next) => {
     let publicServer: number = req.body[0].public_server;
     let flagCode: string = req.body[0].flag;
     let gotvPort: number = req.body[0].gotv_port;
-    let pterodactylId: string | null = req.body[0].pterodactyl_id || null;
+    // Starting and stopping the servers of the panels is for the admins.
+    let pterodactylId: string | null = (Utils.adminCheck(req.user!) && req.body[0].pterodactyl_id) || null;
+    let pterodactylPanelId: number | null = (pterodactylId && req.body[0].pterodactyl_panel_id) || null;
     let sql: string =
-      "INSERT INTO game_server (user_id, ip_string, port, rcon_password, display_name, public_server, flag, gotv_port, pterodactyl_id) VALUES (?,?,?,?,?,?,?,?,?)";
+      "INSERT INTO game_server (user_id, ip_string, port, rcon_password, display_name, public_server, flag, gotv_port, pterodactyl_id, pterodactyl_panel_id) VALUES (?,?,?,?,?,?,?,?,?,?)";
     insertServer = await db.query(sql, [
       userId,
       ipString,
@@ -521,6 +489,7 @@ router.post("/", Utils.ensureAuthenticated, async (req, res, next) => {
       flagCode,
       gotvPort,
       pterodactylId,
+      pterodactylPanelId,
     ]);
     let ourServer: GameServer = new GameServer(
       req.body[0].ip_string,
@@ -613,11 +582,15 @@ router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
         user_id: req.body[0].user_id,
         flag: req.body[0].flag,
         gotv_port: req.body[0].gotv_port,
-        pterodactyl_id: req.body[0].pterodactyl_id !== undefined ? (req.body[0].pterodactyl_id || null) : undefined,
       };
       // Remove any unwanted nulls.
       updateStmt = await db.buildUpdateStatement(updateStmt);
-      if (!Object.keys(updateStmt)) {
+      // Null here removes the link to the panel.
+      if (Utils.adminCheck(req.user!) && req.body[0].pterodactyl_id !== undefined) {
+        updateStmt.pterodactyl_id = req.body[0].pterodactyl_id || null;
+        updateStmt.pterodactyl_panel_id = (updateStmt.pterodactyl_id && req.body[0].pterodactyl_panel_id) || null;
+      }
+      if (!Object.keys(updateStmt).length) {
         res.status(412).json({
           message: "No update data has been provided.",
         });
@@ -699,7 +672,7 @@ router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
  */
 router.delete("/", Utils.ensureAuthenticated, async (req, res, next) => {
   try {
-    let userCheckSql: string = "SELECT user_id, in_use FROM game_server WHERE id = ?";
+    let userCheckSql: string = "SELECT user_id, in_use, dathost_id FROM game_server WHERE id = ?";
     const checkUser: RowDataPacket[] = await db.query(userCheckSql, [req.body[0].server_id]);
     if (checkUser[0] == null) {
       res.status(404).json({ message: "Server does not exist." });
@@ -717,6 +690,10 @@ router.delete("/", Utils.ensureAuthenticated, async (req, res, next) => {
       res.status(403).json({
         message: "Please cancel the match before deleting this server.",
       });
+    } else if (checkUser[0].dathost_id) {
+      // Still paid for as long as DatHost has it: its row is removed with it.
+      await db.query("UPDATE game_server SET in_use = 1, dathost_delete_at = NOW() WHERE id = ?", [req.body[0].server_id]);
+      res.json({ message: "Game server deleted successfully!" });
     } else {
       let userId: number = req.user!.id;
       let serverId: number = parseInt(req.body[0].server_id);

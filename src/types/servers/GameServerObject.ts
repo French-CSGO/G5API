@@ -8,5 +8,6 @@ export interface GameServerObject {
     public_server?: number,
     flag?: string,
     gotv_port?: number,
-    pterodactyl_id?: string | null
+    pterodactyl_id?: string | null,
+    pterodactyl_panel_id?: number | null
 }

@@ -9,7 +9,7 @@ import { RowDataPacket } from "mysql2";
 import { db } from "./db.js";
 import GameServer from "../utility/serverrcon.js";
 import GlobalEmitter from "../utility/emitter.js";
-import { startAndWait, isEnabled as pterodactylEnabled } from "./pterodactyl.js";
+import { startAndWait } from "./pterodactyl.js";
 import { announceNewMatch, updateScoreboard, sendGotvMatchEmbed } from "./discord.js";
 
 export async function finalizeMatchServer(matchId: number): Promise<void> {
@@ -22,18 +22,11 @@ export async function finalizeMatchServer(matchId: number): Promise<void> {
 
   if (server_id != null) {
     const serveInfo: RowDataPacket[] = await db.query(
-      "SELECT rcon_password, ip_string, port, pterodactyl_id FROM game_server WHERE id=?",
+      "SELECT rcon_password, ip_string, port, pterodactyl_id, pterodactyl_panel_id FROM game_server WHERE id=?",
       [server_id]
     );
     if (serveInfo.length) {
-      if (pterodactylEnabled() && serveInfo[0].pterodactyl_id) {
-        await startAndWait(
-          serveInfo[0].pterodactyl_id,
-          serveInfo[0].ip_string,
-          serveInfo[0].port,
-          serveInfo[0].rcon_password
-        );
-      }
+      await startAndWait(serveInfo[0]);
 
       const newServer: GameServer = new GameServer(
         serveInfo[0].ip_string,

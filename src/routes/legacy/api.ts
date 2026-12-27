@@ -21,6 +21,8 @@ import {
   buildTournamentStateBody
 } from "../../utility/challongeV2.js";
 import { getSetting } from "../../services/settings.js";
+import { resetMatchTalkPower } from "../../services/mapflowservices.js";
+import { releaseServer } from "../../services/serverreservation.js";
 import { mark_challonge_match_underway } from "../../services/challonge.js";
 
 /** Rate limit includes.
@@ -269,9 +271,8 @@ router.post("/:match_id/finish", basicRateLimit, async (req, res, next) => {
     let updateSql: string = "UPDATE `match` SET ? WHERE id = ?";
     await db.query(updateSql, [updateStmt, matchID]);
     // Set the server to not be in use.
-    await db.query("UPDATE game_server SET in_use = 0 WHERE id = ?", [
-      matchValues[0].server_id,
-    ]);
+    await releaseServer(matchValues[0].server_id);
+    await resetMatchTalkPower(matchID);
 
     // Check if we are pugging.
     if (matchValues[0].is_pug != null && matchValues[0].is_pug == 1) {

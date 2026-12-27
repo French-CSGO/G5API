@@ -11,7 +11,9 @@ import { Response } from "express";
 import { resetPauseState } from "./matchpause.js";
 import Utils from "../utility/utils.js";
 import update_challonge_match from "../services/challonge.js";
-import { stopAfterDelay, isEnabled as pterodactylEnabled, getShutdownDelay } from "./pterodactyl.js";
+import { stopAfterDelay, isPterodactylServer, getShutdownDelay } from "./pterodactyl.js";
+import { releaseServer } from "./serverreservation.js";
+import { resetMatchTalkPower } from "./mapflowservices.js";
 import { sendMapResultEvent, sendSeriesResultEvent, sendVetoCompleteEmbed } from "./discord.js";
 import config from "config";
 
@@ -28,7 +30,7 @@ class SeriesFlowService {
       let updateObject: {};
 
       const matchInfo: RowDataPacket[] = await db.query(
-        "SELECT m.team1_id, m.team2_id, m.max_maps, m.start_time, m.server_id, m.is_pug, m.season_id, gs.pterodactyl_id " +
+        "SELECT m.team1_id, m.team2_id, m.max_maps, m.start_time, m.server_id, m.is_pug, m.season_id, gs.pterodactyl_id, gs.pterodactyl_panel_id " +
         "FROM `match` m LEFT JOIN game_server gs ON gs.id = m.server_id WHERE m.id = ?",
         [event.matchid]
       );
@@ -53,23 +55,14 @@ class SeriesFlowService {
       await db.query(updateSql, [updateObject, event.matchid]);
       // Set server to not be in use.
       // If Pterodactyl is enabled and the server has a pterodactyl_id, delay shutdown and release.
-      if (pterodactylEnabled() && matchInfo[0].pterodactyl_id) {
+      if (isPterodactylServer(matchInfo[0])) {
         const shutdownDelay = getShutdownDelay();
-        const serverId = matchInfo[0].server_id;
-        const pterodactylId = matchInfo[0].pterodactyl_id;
-        stopAfterDelay(pterodactylId, shutdownDelay);
-        setTimeout(async () => {
-          try {
-            await db.query("UPDATE game_server SET in_use = 0 WHERE id = ?", [serverId]);
-            console.log(`[Pterodactyl] Server ${pterodactylId} released (in_use = 0)`);
-          } catch (err) {
-            console.error(`[Pterodactyl] Failed to release server ${pterodactylId}:`, err);
-          }
-        }, shutdownDelay);
+        stopAfterDelay(matchInfo[0], shutdownDelay);
+        setTimeout(() => releaseServer(matchInfo[0].server_id), shutdownDelay);
       } else {
-        updateSql = "UPDATE game_server SET in_use = 0 WHERE id = ?";
-        await db.query(updateSql, [matchInfo[0].server_id]);
+        await releaseServer(matchInfo[0].server_id);
       }
+      await resetMatchTalkPower(event.matchid);
 
       // Check if we are pugging.
       if (matchInfo[0].is_pug != null && matchInfo[0].is_pug == 1) {
@@ -111,7 +104,7 @@ class SeriesFlowService {
           matchInfo[0].team1_id,
           matchInfo[0].team2_id,
           matchInfo[0].max_maps,
-          event.winner.team
+          event.winner?.team ?? "none"
         );
       }
       // Discord server event — fin du match

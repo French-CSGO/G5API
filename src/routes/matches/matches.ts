@@ -18,6 +18,7 @@ import GameServer from "../../utility/serverrcon.js";
 import config from "config";
 
 import GlobalEmitter from "../../utility/emitter.js";
+import { resetMatchTalkPower } from "../../services/mapflowservices.js";
 import { announceNewMatch, updateScoreboard, sendGotvMatchEmbed } from "../../services/discord.js";
 
 import { compare } from "compare-versions";
@@ -26,10 +27,16 @@ import { MatchData } from "../../types/matches/MatchData.js";
 import { TeamData } from "../../types/teams/TeamData.js";
 import { RowDataPacket } from "mysql2";
 import { AccessMessage } from "../../types/mapstats/AccessMessage.js";
-import { startAndWait, isEnabled as pterodactylEnabled } from "../../services/pterodactyl.js";
+import { startAndWait } from "../../services/pterodactyl.js";
 import { createVetoSession } from "../../services/prevetoservice.js";
 import ConnectedPlayersService from "../../services/connectedplayers.js";
 import { getPauseStates } from "../../services/matchpause.js";
+import {
+  deleteFinishedMatch,
+  isLinkedToToornament,
+  MatchAdminError,
+  unlinkFromToornament
+} from "../../services/matchadmin.js";
 import { claimServer, releaseServer, SERVER_IN_USE } from "../../services/serverreservation.js";
 
 
@@ -623,6 +630,7 @@ router.get("/:match_id", async (req, res, next) => {
       return;
     }
     const match: any = JSON.parse(JSON.stringify(matches[0]));
+    match.toornament_linked = await isLinkedToToornament(matchID);
     res.json({ match });
   } catch (err) {
     console.error(err);
@@ -1598,18 +1606,11 @@ router.post("/", Utils.ensureAuthenticated, async (req, res, next) => {
     }
     if (!req.body[0].ignore_server) {
       let ourServerSql: string =
-        "SELECT rcon_password, ip_string, port, pterodactyl_id FROM game_server WHERE id=?";
+        "SELECT rcon_password, ip_string, port, pterodactyl_id, pterodactyl_panel_id FROM game_server WHERE id=?";
       const serveInfo: RowDataPacket[] = await db.query(ourServerSql, [req.body[0].server_id]);
 
       // If Pterodactyl is enabled and the server has a pterodactyl_id, start it and wait for readiness
-      if (pterodactylEnabled() && serveInfo[0].pterodactyl_id) {
-        await startAndWait(
-          serveInfo[0].pterodactyl_id,
-          serveInfo[0].ip_string,
-          serveInfo[0].port,
-          serveInfo[0].rcon_password
-        );
-      }
+      await startAndWait(serveInfo[0]);
 
       const newServer: GameServer = new GameServer(
         serveInfo[0].ip_string,
@@ -1923,6 +1924,7 @@ router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
       ) {
         // The match is over whatever the game server answers, so always give the server back.
         if (matchRow[0].server_id != null) await releaseServer(matchRow[0].server_id);
+        await resetMatchTalkPower(matchRow[0].id);
         if (serverConn != null && await serverConn.endGet5Match()) {
           sql = "UPDATE `match` SET plugin_version = ? WHERE id = ?";
           let get5Version: string = await serverConn.getGet5Version();
@@ -1984,7 +1986,7 @@ router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
  *
  * /matches:
  *   delete:
- *     description: Delete a match and all values associated if it is cancelled.
+ *     description: Delete a finished, cancelled or forfeited match with its stats, vetoes, pauses, demos and stored backups.
  *     produces:
  *       - application/json
  *     requestBody:
@@ -2028,38 +2030,14 @@ router.delete("/", Utils.ensureAuthenticated, async (req, res, next) => {
       return;
     } else {
       try {
-        let matchId: string = req.body[0].match_id;
-        let isMatchCancelled: string =
-          "SELECT cancelled, forfeit, end_time, user_id from `match` WHERE id = ?";
-        // First find any matches/mapstats/playerstats associated with the team.
-        let playerStatDeleteSql: string = "DELETE FROM player_stats WHERE match_id = ?";
-        let mapStatDeleteSql = "DELETE FROM map_stats WHERE match_id = ?";
-        let spectatorDeleteSql: string =
-          "DELETE FROM match_spectator WHERE match_id = ?";
-        const matchCancelledResult: RowDataPacket[] = await db.query(isMatchCancelled, [matchId]);
-        if (
-          matchCancelledResult[0].cancelled == 1 ||
-          matchCancelledResult[0].forfeit == 1 ||
-          matchCancelledResult[0].end_time != null
-        ) {
-          let deleteMatchsql: string = "DELETE FROM `match` WHERE id = ?";
-          await db.query(playerStatDeleteSql, [matchId]);
-          await db.query(mapStatDeleteSql, [matchId]);
-          await db.query(spectatorDeleteSql, [matchId]);
-          const delRows: RowDataPacket[] = await db.query(deleteMatchsql, [matchId]);
-          // @ts-ignore
-          if (delRows.affectedRows > 0) {
-            updateScoreboard();
-            res.json({ message: "Match deleted successfully!" });
-          } else throw "We found an issue deleting the match values.";
-          return;
-        } else {
-          res.status(403).json({
-            message: "Cannot delete match as it is not cancelled."
-          });
+        await deleteFinishedMatch(req.body[0].match_id);
+        updateScoreboard();
+        res.json({ message: "Match deleted successfully!" });
+      } catch (err) {
+        if (err instanceof MatchAdminError) {
+          res.status(err.status).json({ message: err.message });
           return;
         }
-      } catch (err) {
         res.status(500).json({ message: (err as Error).toString() });
       }
     }
@@ -2099,6 +2077,43 @@ router.delete("/", Utils.ensureAuthenticated, async (req, res, next) => {
       res.status(500).json({ message: (err as Error).toString() });
       return;
     }
+  }
+});
+
+/**
+ * @swagger
+ *
+ * /matches/:match_id/toornament/unlink:
+ *   post:
+ *     description: Unlinks a match from Toornament. Its results are no longer sent, and the Toornament match can be created again.
+ *     tags:
+ *       - matches
+ *     responses:
+ *       200:
+ *         $ref: '#/components/schemas/SimpleResponse'
+ *       403:
+ *         $ref: '#/components/responses/Unauthorized'
+ *       404:
+ *         $ref: '#/components/responses/NotFound'
+ *       409:
+ *         description: The match is not linked to Toornament.
+ */
+router.post("/:match_id/toornament/unlink", Utils.ensureAuthenticated, async (req, res) => {
+  try {
+    const errMessage = await Utils.getUserMatchAccessNoFinalize(req.params.match_id, req.user!, true);
+    if (errMessage != null) {
+      res.status(errMessage.status).json({ message: errMessage.message });
+      return;
+    }
+    await unlinkFromToornament(Number(req.params.match_id));
+    res.json({ message: "Match unlinked from Toornament." });
+  } catch (err) {
+    if (err instanceof MatchAdminError) {
+      res.status(err.status).json({ message: err.message });
+      return;
+    }
+    console.error(err);
+    res.status(500).json({ message: (err as Error).toString() });
   }
 });
 

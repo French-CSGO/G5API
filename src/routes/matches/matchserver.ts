@@ -9,7 +9,10 @@ const router = Router();
 
 import {db} from "../../services/db.js";
 
-import { claimServer, releaseServer, SERVER_IN_USE } from "../../services/serverreservation.js";
+import { MatchAdminError, moveMatchToServer } from "../../services/matchadmin.js";
+
+import { resetMatchTalkPower } from "../../services/mapflowservices.js";
+import { releaseServer } from "../../services/serverreservation.js";
 
 import Utils from "../../utility/utils.js";
 
@@ -17,7 +20,7 @@ import GameServer from "../../utility/serverrcon.js";
 
 import config from "config";
 
-import { existsSync, readdir, readFile, stat } from "fs";
+import { readdir, readFile, stat } from "fs";
 import path from "path";
 import { AccessMessage } from "../../types/mapstats/AccessMessage.js";
 import { RowDataPacket } from "mysql2";
@@ -117,7 +120,6 @@ router.get(
             "UPDATE map_stats SET ? WHERE match_id=? AND map_number=0";
         }
         let matchSql: string = "UPDATE `match` SET ? WHERE id=?";
-        let serverUpdateSql: string = "UPDATE game_server SET in_use=0 WHERE id=?";
         if (!mapStat.length) {
           mapStatId = await db.query(mapStatSql, [newStatStmt]);
         }
@@ -130,7 +132,8 @@ router.get(
           matchUpdateStmt,
           req.params.match_id,
         ]);
-        await db.query(serverUpdateSql, [matchRow[0].server_id]);
+        await releaseServer(matchRow[0].server_id);
+        await resetMatchTalkPower(req.params.match_id);
         if (matchRow[0].is_pug != null && matchRow[0].is_pug == 1) {
           await Utils.updatePugStats(
               req.params.match_id,
@@ -235,7 +238,6 @@ router.get(
             "UPDATE map_stats SET ? WHERE match_id=? AND map_number=0";
         }
         let matchSql: string = "UPDATE `match` SET ? WHERE id=?";
-        let serverUpdateSql: string = "UPDATE game_server SET in_use=0 WHERE id=?";
         if (!mapStat.length) {
           await db.query(mapStatSql, [newStatStmt]);
         }
@@ -248,7 +250,8 @@ router.get(
           matchUpdateStmt,
           req.params.match_id,
         ]);
-        await db.query(serverUpdateSql, [matchRow[0].server_id]);
+        await releaseServer(matchRow[0].server_id);
+        await resetMatchTalkPower(req.params.match_id);
         // Let the server cancel the match first, or attempt to?
         if (matchRow[0].server_id != null) {
           let serverUpdate: GameServer = await getGameServer(req.params.match_id);
@@ -1134,7 +1137,7 @@ router.post(
  *
  *  /matches/:match_id/backup/remote:
  *   post:
- *     description: Runs a backup stored on the API remotely to a specified game server, provided it is available.
+ *     description: Moves a match to another game server, provided it is available, and loads it there from a backup stored on the API or from the start.
  *     produces:
  *       - application/json
  *     parameters:
@@ -1156,7 +1159,7 @@ router.post(
  *                  description: The ID of the server that you wish to restore to.
  *                backup_file:
  *                  type: string
- *                  description: The name of the backup file. This can be retrieved via a GET.
+ *                  description: The name of the backup file. This can be retrieved via a GET. Without it, the match is loaded from the start.
  *     tags:
  *       - matches
  *     responses:
@@ -1191,25 +1194,17 @@ router.post(
         res.status(errMessage.status).json({ message: errMessage.message });
         return;
       } else {
-        let newServerId: number = parseInt(req.body[0].server_id);
-        let newServerInfo: string =
-          "SELECT id, user_id, ip_string, port, rcon_password, public_server FROM game_server WHERE id = ?";
-        let configString: string = req.body[0].backup_file;
-        if (!/^[\w\-. ]+$/.test(configString) || !/^\d+$/.test(req.params.match_id)) {
+        const matchId: number = Number(req.params.match_id);
+        const newServerId: number = parseInt(req.body[0].server_id);
+        const backupFile: string | null = req.body[0].backup_file || null;
+        if (backupFile && !/^[\w\-. ]+$/.test(backupFile)) {
           res.status(400).json({ message: "Invalid backup file name or match ID." });
           return;
         }
-
-        // Retrieve OLD server_id before any updates.
-        const matchServerId: RowDataPacket[] = await db.query(
-          "SELECT server_id FROM `match` WHERE id = ?",
-          [req.params.match_id]
+        const newServerRow: RowDataPacket[] = await db.query(
+          "SELECT user_id, public_server FROM game_server WHERE id = ?",
+          [newServerId]
         );
-        const oldServerId: number = matchServerId[0].server_id;
-
-        const newServerRow: RowDataPacket[] = await db.query(newServerInfo, [
-          newServerId
-        ]);
         if (!newServerRow[0]) {
           res.status(404).json({ message: "Server not found." });
           return;
@@ -1221,62 +1216,13 @@ router.post(
             return;
           }
         }
-
-        // Check to see if file exists in our public directory.
-        const safeConfigName = path.basename(configString);
-        if (!existsSync(`public/backups/${req.params.match_id}/${safeConfigName}`)) {
-          res.status(412).json({ message: "Backup name invalid." });
-          return;
-        }
-
-        let serverUpdate: GameServer = new GameServer(
-          newServerRow[0].ip_string,
-          newServerRow[0].port,
-          newServerRow[0].rcon_password
-        );
-
-        // Verify MatchZy is present on server B before proceeding.
-        if (!(await serverUpdate.isGet5Available())) {
-          res.status(412).json({ message: "MatchZy is unavailable on the target server." });
-          return;
-        }
-
-        // 1. Reserve server B, before anything changes on server A.
-        const isMoving: boolean = oldServerId !== newServerId;
-        if (isMoving && !(await claimServer(newServerId))) {
-          res.status(409).json(SERVER_IN_USE);
-          return;
-        }
-
         try {
-          // 2. End match on server A. It stays reserved until server B has the match.
-          if (oldServerId && isMoving) {
-            try {
-              let oldServer: GameServer = await getGameServer(req.params.match_id);
-              await oldServer.endMatchForServerMove();
-            } catch (_) {
-              // Best-effort: continue even if old server is unreachable.
-            }
-          }
-
-          // 3. Send get5_loadbackup_url to server B.
-          await serverUpdate.restoreBackupFromURL(
-            config.get("server.apiURL") + `/backups/${req.params.match_id}/${safeConfigName}`
-          );
-
-          // 4. Update match server_id.
-          await db.query("UPDATE `match` SET server_id = ? WHERE id = ?", [newServerId, req.params.match_id]);
-          if (oldServerId && isMoving) await releaseServer(oldServerId);
-
-          res.json({
-            message: `Backup ${safeConfigName} successfully restored on server ${newServerId}.`
-          });
+          res.json(await moveMatchToServer(matchId, newServerId, backupFile));
         } catch (err) {
-          if (isMoving) await releaseServer(newServerId);
-          res.status(500).json({ message: "Error on game server.", response: err });
-        } finally {
-          return;
+          if (!(err instanceof MatchAdminError)) throw err;
+          res.status(err.status).json({ message: err.message, ...(err.code && { code: err.code }) });
         }
+        return;
       }
     } catch (err) {
       console.error(err);

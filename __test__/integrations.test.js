@@ -1,0 +1,380 @@
+import { createServer } from 'http';
+import { createServer as createTcpServer } from 'net';
+import { agent } from 'supertest';
+
+// Local copies of the outside services: the address of DatHost must be known before the app is loaded.
+const answers = {};
+const calls = [];
+const fakeApi = createServer((req, res) => {
+  const chunks = [];
+  req.on("data", (chunk) => chunks.push(chunk));
+  req.on("end", () => {
+    const body = Buffer.concat(chunks).toString();
+    calls.push({ route: `${req.method} ${req.url.split("?")[0]}`, body, authorization: req.headers.authorization });
+    const answer = answers[calls[calls.length - 1].route];
+    const [status, data] = Array.isArray(answer) ? answer : [answer === undefined ? 404 : 200, answer ?? {}];
+    res.writeHead(status, { "content-type": "application/json" });
+    res.end(Buffer.isBuffer(data) ? data : JSON.stringify(data));
+  });
+});
+await new Promise((resolve) => fakeApi.listen(0, "127.0.0.1", resolve));
+const API = `http://127.0.0.1:${fakeApi.address().port}`;
+process.env.DATHOST_API_URL = `${API}/dathost`;
+process.env.DATHOST_POLL_MS = "20";
+process.env.MATCHZY_RELEASE_URL = `${API}/release`;
+
+const tsCommands = [];
+const fakeTeamSpeak = createTcpServer((socket) => {
+  socket.on("error", () => {});
+  socket.write("TS3\n\rWelcome to the TeamSpeak 3 ServerQuery interface.\n\r");
+  socket.on("data", (data) => {
+    for (const line of data.toString().split("\n").map((l) => l.trim()).filter(Boolean)) {
+      tsCommands.push(line);
+      const isRefused = line.startsWith("login") && !line.includes("good");
+      if (line.startsWith("channellist")) {
+        socket.write("cid=1 pid=0 channel_order=0 channel_name=Tournoi total_clients=0|cid=7 pid=1 channel_order=0 channel_name=Int\\sA total_clients=0\n\r");
+      }
+      socket.write(isRefused ? "error id=520 msg=invalid\\sloginname\\sor\\spassword\n\r" : "error id=0 msg=ok\n\r");
+      if (line === "quit") socket.end();
+    }
+  });
+});
+await new Promise((resolve) => fakeTeamSpeak.listen(0, "127.0.0.1", resolve));
+const TS = { name: "TS", host: "127.0.0.1", query_port: fakeTeamSpeak.address().port, voice_port: 9988, login: "admin" };
+
+const { default: app } = await import('../app.js');
+const { db } = await import('../src/services/db.js');
+const { setSettings, getSetting } = await import('../src/services/settings.js');
+const { getShutdownDelay, importPanelFromSettings, startAndWait } = await import('../src/services/pterodactyl.js');
+const { createDathostServer, deleteDueDathostServers, getDathostServerStatus } = await import('../src/services/dathost.js');
+const { claimServer, releaseServer } = await import('../src/services/serverreservation.js');
+const { sendSeriesResultEvent, updateScoreboard, announceNewMatch } = await import('../src/services/discord.js');
+const { default: Utils } = await import('../src/utility/utils.js');
+
+const MOCK_STEAM_ID = '76561198025644194';
+const KEY = "INTEGRATIONSKEY";
+const HOOK = "https://discord.com/api/webhooks/123456789012345678/";
+let request, userId, teamIds, seasonId, matchId, tsId;
+
+const loginAs = async (admin, super_admin) => {
+  await db.query("UPDATE user SET admin = ?, super_admin = ? WHERE id = ?", [admin, super_admin, userId]);
+  request = agent(app);
+  await request.get('/auth/steam/return').expect(302);
+};
+const insert = async (table, row) => (await db.query(`INSERT INTO ${table} SET ?`, [row])).insertId;
+const rowOf = async (table, id) => (await db.query(`SELECT * FROM ${table} WHERE id = ?`, [id]))[0];
+const until = async (check) => {
+  for (let i = 0; i < 100; i++) {
+    if (await check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 30));
+  }
+  throw new Error("Did not happen in time");
+};
+const send = (body) => request.post('/v2').set('Authorization', KEY).send({ matchid: matchId, map_number: 0, ...body }).expect(200);
+/** Talk powers sent to TeamSpeak since the last call, once "count" of them are there. */
+const powers = async (count) => {
+  const sent = () => tsCommands.filter((c) => c.startsWith("channeladdperm")).map((c) => [c.match(/cid=(\d+)/)[1], c.match(/permvalue=(\d+)/)[1]].join(":"));
+  await until(() => sent().length >= count);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const result = sent().sort();
+  tsCommands.length = 0;
+  return result;
+};
+
+beforeAll(async () => {
+  await agent(app).get('/auth/steam/return').expect(302);
+  userId = (await db.query("SELECT id FROM user WHERE steam_id = ?", [MOCK_STEAM_ID]))[0].id;
+  await loginAs(1, 1);
+  teamIds = [await insert("team", { user_id: userId, name: "Int A" }), await insert("team", { user_id: userId, name: "Int B" })];
+  seasonId = await insert("season", { user_id: userId, name: "Int season", start_date: new Date() });
+  matchId = await insert("`match`", {
+    user_id: userId, team1_id: teamIds[0], team2_id: teamIds[1], team1_string: "Int A", team2_string: "@everyone",
+    max_maps: 1, title: "Int", skip_veto: 1, veto_mappool: "de_nuke", api_key: KEY, season_id: seasonId,
+    start_time: new Date(), plugin_version: "0.15.0"
+  });
+  await insert("map_stats", { match_id: matchId, map_number: 0, map_name: "de_nuke", start_time: new Date() });
+});
+
+afterAll(async () => {
+  await Promise.all([fakeApi, fakeTeamSpeak].map((server) => new Promise((resolve) => server.close(resolve))));
+});
+
+describe('TeamSpeak', () => {
+  it('Is set by a super admin, and never gives the password back.', async () => {
+    await loginAs(1, 0);
+    await request.get('/integrations/teamspeak/servers').expect(403);
+    await loginAs(1, 1);
+    await request.post('/integrations/teamspeak/servers').send(TS).expect(400);
+    tsId = (await request.post('/integrations/teamspeak/servers').send({ ...TS, password: "good" }).expect(200)).body.id;
+    const { items } = (await request.get('/integrations/teamspeak/servers').expect(200)).body;
+    expect(items.find((s) => s.id === tsId)).toEqual({ id: tsId, ...TS, has_secret: true });
+    expect((await rowOf("teamspeak_server", tsId)).password).not.toContain("good");
+  });
+
+  it('Does not send the saved password to another address.', async () => {
+    const res = await request.put(`/integrations/teamspeak/servers/${tsId}`).send({ ...TS, host: "elsewhere" }).expect(400);
+    expect(res.body.code).toBe("SECRET_REQUIRED");
+    await request.put(`/integrations/teamspeak/servers/${tsId}`).send({ ...TS, name: "TS 2" }).expect(200);
+    await request.post(`/integrations/teamspeak/servers/${tsId}/test`).expect(200, { count: 2 });
+  });
+
+  it('Lists the channels, and gives each to one team.', async () => {
+    await loginAs(1, 0);
+    const { channels } = (await request.get(`/integrations/teamspeak/servers/${tsId}/channels`).expect(200)).body;
+    expect(channels[1]).toEqual({ id: 7, name: "Int A", path: "Tournoi / Int A" });
+    await request.put(`/integrations/teamspeak/teams/${teamIds[0]}`).send({ server_id: tsId }).expect(400);
+    await request.put(`/integrations/teamspeak/teams/${teamIds[0]}`).send({ server_id: tsId, channel_id: 7 }).expect(200);
+    await request.put(`/integrations/teamspeak/teams/${teamIds[1]}`).send({ server_id: tsId, channel_id: 7 }).expect(409);
+    await request.put(`/integrations/teamspeak/teams/${teamIds[1]}`).send({ server_id: tsId, channel_id: 8 }).expect(200);
+    await request.get(`/integrations/teamspeak/teams/${teamIds[0]}`).expect(200, { server_id: tsId, channel_id: 7 });
+    await loginAs(0, 0);
+    await request.put(`/integrations/teamspeak/teams/${teamIds[0]}`).send({ server_id: null }).expect(403);
+  });
+
+  it('Follows the match with channeladdperm, never channeledit.', async () => {
+    tsCommands.length = 0;
+    await send({ event: "round_start", round_number: 1 });
+    expect(await powers(2)).toEqual(["7:35", "8:35"]);
+    await send({ event: "round_freeze_end", round_number: 1 }).catch(() => {});
+    const { default: MapFlowService } = await import('../src/services/mapflowservices.js');
+    const res = { status: () => ({ send: () => {} }) };
+    await MapFlowService.OnRoundLive({ matchid: String(matchId) }, res);
+    expect(await powers(2)).toEqual(["7:45", "8:45"]);
+    // A technical pause asked during the round waits for its end.
+    await send({ event: "game_paused", team: "team1", pause_type: "tech", side: "CT" });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(tsCommands).toEqual([]);
+    await MapFlowService.OnRoundStart({ matchid: String(matchId), map_number: 0, round_number: 2 }, res);
+    await send({ event: "game_paused", team: "team1", pause_type: "admin", side: "CT" });
+    await until(() => tsCommands.some((c) => c.includes("permvalue=55")));
+    expect(tsCommands.filter((c) => c.includes("channeledit"))).toEqual([]);
+    expect(tsCommands.find((c) => c.startsWith("channeladdperm"))).toContain("permsid=i_client_needed_talk_power");
+    await powers(2);
+  });
+
+  it('Gives the voice back when the match is cancelled.', async () => {
+    await loginAs(1, 1);
+    const cancelled = await insert("`match`", {
+      user_id: userId, team1_id: teamIds[0], team2_id: teamIds[1], max_maps: 1, title: "x", api_key: KEY, skip_veto: 1,
+      veto_mappool: "de_nuke", team1_string: "a", team2_string: "b", start_time: new Date()
+    });
+    await request.get(`/matches/${cancelled}/cancel`);
+    expect(await powers(2)).toEqual(["7:35", "8:35"]);
+  });
+
+  it('Does not stop the match when TeamSpeak refuses.', async () => {
+    await db.query("UPDATE teamspeak_server SET password = ? WHERE id = ?", [Utils.encrypt("wrong"), tsId]);
+    await send({ event: "game_paused", team: "team1", pause_type: "tech", side: "CT" });
+    await request.post(`/integrations/teamspeak/servers/${tsId}/test`).expect(502);
+    await request.delete(`/integrations/teamspeak/servers/${tsId}`).expect(200);
+    expect((await rowOf("team", teamIds[0])).ts_server_id).toBeNull();
+  });
+});
+
+describe('Pterodactyl', () => {
+  let linked;
+  it('Moves the panel of the settings to the list.', async () => {
+    linked = await insert("game_server", {
+      user_id: userId, ip_string: "127.0.0.1", port: 1, display_name: "Ptero", rcon_password: Utils.encrypt("r"), pterodactyl_id: "abc", in_use: 0
+    });
+    await setSettings({ "pterodactyl.enabled": "true", "pterodactyl.url": `${API}/one`, "pterodactyl.apiKey": "key-one" });
+    await importPanelFromSettings();
+    await importPanelFromSettings();
+    const panels = await db.query("SELECT * FROM pterodactyl_panel");
+    expect(panels.length).toBe(1);
+    expect(Utils.decrypt(panels[0].api_key)).toBe("key-one");
+    expect((await rowOf("game_server", linked)).pterodactyl_panel_id).toBe(panels[0].id);
+    expect([getSetting("pterodactyl.url"), getSetting("pterodactyl.apiKey")]).toEqual(["", ""]);
+  });
+
+  it('Lists the servers of all the panels, even when one does not answer.', async () => {
+    const list = (identifier) => ({ data: [{ attributes: { identifier, name: identifier } }], meta: { pagination: { total_pages: 1 } } });
+    answers["GET /one/api/client"] = list("abc");
+    answers["GET /one/api/client/servers/abc/resources"] = { attributes: { current_state: "running" } };
+    answers["GET /two/api/client"] = list("abc");
+    const { id } = (await request.post('/integrations/pterodactyl/panels').send({ name: "Two", url: `${API}/two/`, api_key: "key-two" }).expect(200)).body;
+    await request.post('/integrations/pterodactyl/panels').send({ name: "Bad", url: "ftp://x", api_key: "k" }).expect(400);
+    let { servers } = (await request.get('/servers/pterodactyl-list').expect(200)).body;
+    expect(servers.map((s) => [s.panel_name, s.identifier, s.status])).toEqual([["Pterodactyl", "abc", "running"], ["Two", "abc", "unknown"]]);
+    answers["GET /two/api/client"] = [500, {}];
+    servers = (await request.get('/servers/pterodactyl-list').expect(200)).body.servers;
+    expect(servers.length).toBe(1);
+
+    // The same identifier on two panels: only the right one is asked.
+    await request.put('/servers').send([{ server_id: linked, pterodactyl_id: "abc", pterodactyl_panel_id: id }]).expect(200);
+    calls.length = 0;
+    answers["GET /two/api/client/servers/abc/resources"] = { attributes: { current_state: "offline" } };
+    answers["POST /two/api/client/servers/abc/power"] = [204, {}];
+    await expect(startAndWait(await rowOf("game_server", linked), 1)).rejects.toThrow("did not become ready");
+    expect(calls.map((c) => c.route)).toContain("POST /two/api/client/servers/abc/power");
+    expect(new Set(calls.map((c) => c.authorization))).toEqual(new Set(["Bearer key-two"]));
+  });
+
+  it('Can unlink a server, for admins only.', async () => {
+    await request.put('/servers').send([{ server_id: linked, pterodactyl_id: null }]).expect(200);
+    expect(await rowOf("game_server", linked)).toMatchObject({ pterodactyl_id: null, pterodactyl_panel_id: null });
+    await loginAs(0, 0);
+    await request.put('/servers').send([{ server_id: linked, display_name: "Renamed", pterodactyl_id: "abc" }]).expect(200);
+    expect((await rowOf("game_server", linked)).pterodactyl_id).toBeNull();
+    await loginAs(1, 1);
+  });
+
+  it('Reads the delay in seconds.', async () => {
+    await setSettings({ "pterodactyl.shutdownDelay": "120" });
+    expect(getShutdownDelay()).toBe(120000);
+    // Former default, in milliseconds.
+    await setSettings({ "pterodactyl.shutdownDelay": "300000" });
+    expect(getShutdownDelay()).toBe(300000);
+  });
+});
+
+describe('Discord channels of a season', () => {
+  const sent = [];
+  let status = 200;
+  const realFetch = globalThis.fetch;
+  beforeAll(async () => {
+    globalThis.fetch = async (url, init) => {
+      sent.push({ url, method: init.method, body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ id: `m${sent.length}` }), { status });
+    };
+    await setSettings({ "discord.enabled": "true" });
+  });
+  afterAll(async () => {
+    globalThis.fetch = realFetch;
+    await setSettings({ "discord.enabled": "false" });
+  });
+
+  it('Accepts only Discord, from the admins.', async () => {
+    const put = (body) => request.put(`/seasons/${seasonId}/discord`).send(body);
+    for (const live of ["http://localhost/", "https://discord.com.evil.test/api/webhooks/123456789012345678/a", "42", `${HOOK}a/../../x`]) {
+      expect((await put({ live }).expect(400)).body.field).toBe("live");
+    }
+    await put({ announce: `${HOOK}announce`, results: HOOK.replace("discord", "discordapp") + "results", live: "" }).expect(200);
+    expect((await request.get(`/seasons/${seasonId}/discord`).expect(200)).body)
+      .toEqual({ announce: `${HOOK}announce`, live: null, results: `${HOOK}results`, enabled: true });
+    expect(JSON.stringify((await request.get(`/seasons/${seasonId}`)).body)).not.toContain("webhooks");
+    await request.get("/seasons/999999/discord").expect(404);
+    await loginAs(0, 0);
+    await request.get(`/seasons/${seasonId}/discord`).expect(403);
+    await loginAs(1, 1);
+  });
+
+  it('Announces the matches and the results, without notifying anyone.', async () => {
+    sent.length = 0;
+    await announceNewMatch(matchId);
+    await sendSeriesResultEvent({ matchid: String(matchId), matchUrl: "http://x", team1Name: "A", team2Name: "B", team1SeriesScore: 1, team2SeriesScore: 0, winnerName: "A" });
+    expect(sent.map((s) => s.url)).toEqual([`${HOOK}announce`, `${HOOK}results`]);
+    expect(sent[0].body.content).toContain("@everyone");
+    expect(sent[0].body.allowed_mentions).toEqual({ parse: [] });
+    await request.post(`/seasons/${seasonId}/discord/test`).send({ channel: `${HOOK}announce` }).expect(200);
+    status = 404;
+    await request.post(`/seasons/${seasonId}/discord/test`).send({ channel: `${HOOK}announce` }).expect(502);
+    status = 200;
+  });
+
+  it('Keeps a single message for the matches being played.', async () => {
+    await db.query("UPDATE season_discord SET live = ? WHERE season_id = ?", [`${HOOK}live`, seasonId]);
+    sent.length = 0;
+    await Promise.all([updateScoreboard(), updateScoreboard(), updateScoreboard()]);
+    expect(sent.map((s) => [s.method, s.url])).toEqual([["POST", `${HOOK}live?wait=true`]]);
+    const score = (n) => db.query("UPDATE map_stats SET team1_score = ? WHERE match_id = ?", [n, matchId]);
+    await score(5);
+    await updateScoreboard();
+    expect(sent[1]).toMatchObject({ method: "PATCH", url: `${HOOK}live/messages/m1` });
+    expect(sent[1].body.content).toContain("5-0");
+    // Discord does not answer: tried again the next time, in the same message.
+    await score(6);
+    status = 500;
+    await updateScoreboard();
+    status = 200;
+    await updateScoreboard();
+    expect(sent[3]).toMatchObject({ method: "PATCH", url: `${HOOK}live/messages/m1` });
+  });
+});
+
+describe('DatHost', () => {
+  const server = "/dathost/game-servers";
+  const ready = async () => true;
+
+  beforeAll(async () => {
+    answers["GET /release"] = { assets: [
+      { name: "MatchZy-1-with-cssharp-windows.zip", browser_download_url: `${API}/windows` },
+      { name: "MatchZy-1-with-cssharp-linux.zip", browser_download_url: `${API}/linux` }
+    ] };
+    answers["GET /linux"] = Buffer.from("PLUGIN");
+    answers[`POST ${server}`] = { id: "dh1" };
+    for (const path of ["files/matchzy.zip", "unzip/matchzy.zip", "start"]) answers[`POST ${server}/dh1/${path}`] = {};
+    answers[`GET ${server}/dh1`] = { on: true, booting: false, ip: "1.2.3.4", ports: { game: 27100, gotv: 27101 } };
+    answers[`DELETE ${server}/dh1`] = {};
+  });
+
+  it('Is refused until it is set up, and to the users.', async () => {
+    await request.get('/integrations/dathost').expect(200, { enabled: false });
+    await request.post('/integrations/dathost/servers').expect(503);
+    await setSettings({ "dathost.enabled": "true", "dathost.email": "a@b.c", "dathost.password": "pw", "dathost.location": "paris" });
+    await loginAs(0, 0);
+    await request.post('/integrations/dathost/servers').expect(403);
+    await loginAs(1, 1);
+    expect((await request.get('/settings?safe=1')).body["dathost.password"]).toBe("****");
+  });
+
+  it('Rents a server, installs the plugin, then deletes it after the match.', async () => {
+    calls.length = 0;
+    const id = await createDathostServer(userId, ready);
+    expect(await claimServer(id)).toBe(false);
+    await until(async () => (await getDathostServerStatus(id)).status === "ready");
+    expect(calls.map((c) => c.route)).toEqual([
+      `POST ${server}`, "GET /release", "GET /linux", `POST ${server}/dh1/files/matchzy.zip`, `POST ${server}/dh1/unzip/matchzy.zip`,
+      `POST ${server}/dh1/start`, `GET ${server}/dh1`
+    ]);
+    expect(calls[0].authorization).toBe("Basic " + Buffer.from("a@b.c:pw").toString("base64"));
+    expect(calls[0].body).toContain("location=paris");
+    expect(calls[3].body).toContain("PLUGIN");
+    expect(await rowOf("game_server", id)).toMatchObject({ ip_string: "1.2.3.4", port: 27100, gotv_port: 27101, in_use: 0 });
+
+    // Used by a match: never deleted, even an hour later.
+    expect(await claimServer(id)).toBe(true);
+    await db.query("UPDATE `match` SET server_id = ? WHERE id = ?", [id, matchId]);
+    await deleteDueDathostServers();
+    expect(await rowOf("game_server", id)).toBeDefined();
+    // Given back: kept for the demo, but not for another match.
+    await releaseServer(id);
+    expect(await claimServer(id)).toBe(false);
+    await deleteDueDathostServers();
+    expect(await rowOf("game_server", id)).toBeDefined();
+
+    // DatHost does not answer: the server is not forgotten.
+    await db.query("UPDATE game_server SET dathost_delete_at = NOW() - INTERVAL 1 SECOND WHERE id = ?", [id]);
+    answers[`DELETE ${server}/dh1`] = [500, {}];
+    await deleteDueDathostServers();
+    expect(await rowOf("game_server", id)).toBeDefined();
+    answers[`DELETE ${server}/dh1`] = {};
+    await deleteDueDathostServers();
+    expect(await rowOf("game_server", id)).toBeUndefined();
+    expect((await rowOf("`match`", matchId)).server_id).toBeNull();
+  });
+
+  it('Deletes a server that could not be prepared, and one removed by hand.', async () => {
+    answers[`POST ${server}/dh1/start`] = [500, { error: "no slot" }];
+    const failed = await createDathostServer(userId, ready);
+    await until(async () => (await getDathostServerStatus(failed)).status === "failed");
+    expect((await request.get(`/integrations/dathost/servers/${failed}`)).body.message).toContain("HTTP 500");
+    answers[`POST ${server}/dh1/start`] = {};
+    const unused = await createDathostServer(userId, ready);
+    await until(async () => (await getDathostServerStatus(unused)).status === "ready");
+    await request.delete('/servers').send([{ server_id: unused }]).expect(200);
+    calls.length = 0;
+    await deleteDueDathostServers();
+    expect(calls.map((c) => c.route)).toEqual([`DELETE ${server}/dh1`, `DELETE ${server}/dh1`]);
+    expect([await rowOf("game_server", failed), await rowOf("game_server", unused)]).toEqual([undefined, undefined]);
+  });
+});
+
+describe('Theme', () => {
+  it('Is saved with the account.', async () => {
+    await request.put('/users/preferences').send({ theme: "pink" }).expect(400);
+    await request.put('/users/preferences').send({ theme: "light" }).expect(200);
+    expect((await request.get('/isloggedin')).body.theme).toBe("light");
+    await agent(app).put('/users/preferences').send({ theme: "dark" }).expect(302);
+  });
+});

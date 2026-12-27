@@ -268,6 +268,146 @@ router.post("/", Utils.ensureAuthenticated, async (req, res, next) => {
 /**
  * @swagger
  *
+ * /users/new:
+ *   post:
+ *     description: Creates a user from any form of Steam ID, or a profile URL. Super admins only.
+ *     requestBody:
+ *      required: true
+ *      content:
+ *        application/json:
+ *          schema:
+ *            type: object
+ *            required: [steam_id]
+ *            properties:
+ *              steam_id:
+ *                type: string
+ *              name:
+ *                type: string
+ *                description: The name of the Steam profile by default.
+ *              admin:
+ *                type: integer
+ *              super_admin:
+ *                type: integer
+ *              cast:
+ *                type: integer
+ *              username:
+ *                type: string
+ *                description: For the local login, with a password of 8 characters or more.
+ *              password:
+ *                type: string
+ *     tags:
+ *       - users
+ *     responses:
+ *       200:
+ *         $ref: '#/components/schemas/SimpleResponse'
+ *       400:
+ *         description: Invalid Steam ID, username or password.
+ *       403:
+ *         $ref: '#/components/responses/Unauthorized'
+ *       409:
+ *         description: The Steam ID or the username already exists.
+ */
+router.post("/new", Utils.ensureAuthenticated, async (req, res) => {
+  try {
+    if (!Utils.superAdminCheck(req.user!)) {
+      res.status(403).json({ message: "Only super admins can create users." });
+      return;
+    }
+    const { steam_id, name, admin, super_admin, cast, username, password } = req.body ?? {};
+    const steamId = await Utils.getSteamPID(String(steam_id ?? "").trim()).catch(() => "");
+    if (!/^7656119\d{10}$/.test(steamId)) {
+      res.status(400).json({ code: "INVALID_STEAM_ID", message: "Not a valid Steam ID." });
+      return;
+    }
+    if (Boolean(username) !== Boolean(password) || (password && String(password).length < 8)) {
+      res.status(400).json({
+        code: "INVALID_LOGIN",
+        message: "A username needs a password of 8 characters or more."
+      });
+      return;
+    }
+    const existing: RowDataPacket[] = await db.query(
+      "SELECT id FROM user WHERE steam_id = ? OR username = ?",
+      [steamId, username || null]
+    );
+    if (existing.length) {
+      res.status(409).json({ code: "USER_EXISTS", message: "This Steam ID or username already exists." });
+      return;
+    }
+    const displayName: string = String(name || (await Utils.getSteamName(steamId)) || steamId).slice(0, 40);
+    const newUser = {
+      steam_id: steamId,
+      name: displayName,
+      admin: Number(admin) === 1 ? 1 : 0,
+      super_admin: Number(super_admin) === 1 ? 1 : 0,
+      cast: Number(cast) === 1 ? 1 : 0,
+      username: username || null,
+      password: password ? hashSync(String(password), 10) : null,
+      api_key: Utils.encrypt(generate({ length: 64, capitalization: "uppercase" }))
+    };
+    const inserted: any = await db.query("INSERT INTO user SET ?", [newUser]);
+    res.json({ message: "User created successfully.", id: inserted.insertId });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ message: (err as Error).toString() });
+  }
+});
+
+/**
+ * @swagger
+ *
+ * /users/:user_id:
+ *   delete:
+ *     description: >
+ *       Deletes a user. Super admins only. Their seasons, servers, teams, matches and OBS slots are given to the super
+ *       admin who deletes them, so that nothing else is lost.
+ *     tags:
+ *       - users
+ *     responses:
+ *       200:
+ *         $ref: '#/components/schemas/SimpleResponse'
+ *       400:
+ *         description: Users cannot delete themselves.
+ *       403:
+ *         $ref: '#/components/responses/Unauthorized'
+ *       404:
+ *         $ref: '#/components/responses/NotFound'
+ */
+router.delete("/:user_id", Utils.ensureAuthenticated, async (req, res) => {
+  try {
+    if (!Utils.superAdminCheck(req.user!)) {
+      res.status(403).json({ message: "Only super admins can delete users." });
+      return;
+    }
+    const target: RowDataPacket[] = await db.query("SELECT id FROM user WHERE id = ?", [req.params.user_id]);
+    if (!target.length) {
+      res.status(404).json({ message: "User does not exist in the system." });
+      return;
+    }
+    const userId: number = target[0].id;
+    if (userId == req.user!.id) {
+      res.status(400).json({ message: "You cannot delete your own account." });
+      return;
+    }
+    await db.transaction(async (query) => {
+      // Their seasons and servers would be deleted with them.
+      for (const table of ["season", "game_server", "team", "`match`", "obs_slot"]) {
+        await query(`UPDATE ${table} SET user_id = ? WHERE user_id = ?`, [req.user!.id, userId]);
+      }
+      // Without a user, their map list would be added to the one of everybody.
+      await query("DELETE FROM map_list WHERE user_id = ?", [userId]);
+      await query("DELETE FROM user WHERE id = ?", [userId]);
+    });
+    res.json({ message: "User successfully deleted!" });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ message: (err as Error).toString() });
+  }
+});
+
+/**
+ * @swagger
+ *
  * /users:
  *   put:
  *     description: Update a user
@@ -301,6 +441,34 @@ router.post("/", Utils.ensureAuthenticated, async (req, res, next) => {
  *       500:
  *         $ref: '#/components/responses/Error'
  */
+/**
+ * @swagger
+ *
+ * /users/preferences:
+ *   put:
+ *     description: Saves the theme of the logged-in user (system, light or dark). Null for the one of the browser.
+ *     tags: [users]
+ *     responses:
+ *       200:
+ *         description: Saved.
+ *       400:
+ *         description: Unknown theme.
+ */
+router.put("/preferences", Utils.ensureAuthenticated, async (req, res) => {
+  try {
+    const theme: unknown = req.body?.theme ?? null;
+    if (theme !== null && !["system", "light", "dark"].includes(theme as string)) {
+      res.status(400).json({ message: "Unknown theme." });
+      return;
+    }
+    await db.query("UPDATE user SET theme = ? WHERE id = ?", [theme, req.user!.id]);
+    res.json({ message: "Preferences saved.", theme });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ message: (err as Error).toString() });
+  }
+});
+
 router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
   try {
     let userToBeUpdated: RowDataPacket[] = await db.query(
@@ -404,17 +572,6 @@ router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
     }
     let sql: string = "UPDATE user SET ? WHERE id = ?";
     await db.query(sql, [updateUser, userId]);
-    // If we're updating ourselves we need to update their session. Force a reload of session.
-    if (req.user && isSelf) {
-      // Check if the user being updated has admin access to begin with.
-      if (Utils.adminCheck(req.user)) {
-        req.user.super_admin = isSuperAdmin;
-        req.user.admin = isAdmin;
-        req.login(req.user, (err) => {
-          if (err) return next(new Error("Error updating user profile"));
-        });
-      }
-    }
     res.status(200).json({ message: "User successfully updated!" });
   } catch (err) {
     console.error(err);

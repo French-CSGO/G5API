@@ -33,9 +33,15 @@ const DEFAULTS: Record<string, string> = {
 
   // Pterodactyl
   "pterodactyl.enabled": "false",
-  "pterodactyl.url": "",
-  "pterodactyl.apiKey": "",
-  "pterodactyl.shutdownDelay": "300000",
+  "pterodactyl.shutdownDelay": "300",
+
+  // DatHost
+  "dathost.enabled": "false",
+  "dathost.email": "",
+  "dathost.password": "",
+  "dathost.location": "strasbourg",
+  "dathost.gslt_token": "",
+  "dathost.shutdownDelay": "600",
 
   // Toornament
   "toornament.clientId": "",

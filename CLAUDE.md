@@ -109,9 +109,10 @@ config/
 | Service | Fichier | Description |
 |---------|---------|-------------|
 | Discord | `src/services/discord.ts` | Bot : annonces matchs, scoreboard live, events serveur, slash commands |
-| Pterodactyl | `src/services/pterodactyl.ts` | Démarrage auto des serveurs CS2 via le panel |
+| Pterodactyl | `src/services/pterodactyl.ts` | Démarrage auto des serveurs CS2, plusieurs panels (`pterodactyl_panel`) |
 | Toornament | `src/services/toornament.ts` | Sync matchs / résultats avec l'API Toornament |
-| TeamSpeak 3 | `src/services/` | Pause/unpause du talk power TS3 en cours de match |
+| TeamSpeak 3 | `src/services/teamspeak.ts` | Talk power des salons des équipes en cours de match (`channeladdperm`, jamais `channeledit` qui notifie tout le serveur) |
+| DatHost | `src/services/dathost.ts` | Serveurs loués pour un match, supprimés ensuite (`game_server.dathost_id`) |
 | Redis | `src/services/queue.ts` | Queue 5v5 + sessions |
 | MatchZy | `src/routes/v2/` | Réception des webhooks du plugin CS2 |
 
@@ -135,4 +136,5 @@ Clés principales :
 - Les nouvelles routes doivent être montées dans `app.ts`
 - Les nouvelles migrations vont dans les 3 dossiers (development, production, test)
 - Ne jamais modifier les fichiers de migration existants — créer une nouvelle migration
+- Rendre un serveur de jeu uniquement avec `releaseServer()` (`src/services/serverreservation.ts`), jamais avec un `UPDATE in_use = 0`
 - Les événements MatchZy sont définis dans `src/types/` avant d'être traités dans les services

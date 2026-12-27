@@ -372,20 +372,18 @@ class Utils {
       let currentServerInfo = "SELECT user_id FROM game_server WHERE id = ?";
       const matchRow = await db.query(currentMatchInfo, [matchid]);
 
-      // If no server exists no need to check for info.
-      if (!matchRow[0].server_id) return retMessage;
-
-      const serverRow = await db.query(
-        currentServerInfo,
-        matchRow[0].server_id
-      );
       if (matchRow[0].user_id != user.id && !adminCheck) {
         retMessage = {
           status: 403,
           message: "User is not authorized to perform action."
         };
       }
-      if (serverCheck) {
+      // If no server exists no need to check for info.
+      if (serverCheck && matchRow[0].server_id) {
+        const serverRow = await db.query(
+          currentServerInfo,
+          matchRow[0].server_id
+        );
         if (!this.superAdminCheck(user) && serverRow[0].user_id != user.id) {
           retMessage = {
             status: 403,

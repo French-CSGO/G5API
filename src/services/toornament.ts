@@ -1,22 +1,37 @@
-/** Fetch for Toornament API integration.
- * @const
+/** Reports of the matches to Toornament.
+ * @module services/toornament
  */
-import fetch from "node-fetch";
-
-
-
-/** Database module.
- * @const
- */
-import { db } from "../services/db.js";
-
-
+import fetch, { Response } from "node-fetch";
 import { RowDataPacket } from "mysql2";
-
+import { db } from "../services/db.js";
 import { getSetting } from "./settings.js";
-
 import { ToornamentTokenResponse } from "../types/toornament/ToornamentTokenResponse.js";
 import { ToornamentMatch } from "../types/toornament/ToornamentMatch.js";
+
+type ToornamentResult = "win" | "loss" | "draw" | null;
+/** Result of a series: null while it is played, or when it was stopped before its end. */
+export type SeriesOutcome = "team1" | "team2" | "draw" | null;
+
+interface ResolvedMatch {
+  id: string;
+  /** Whether our team1 is the first opponent of the Toornament match. */
+  team1First: boolean;
+}
+
+/** The tests replace it with a local server. */
+const API_URL: string = process.env.TOORNAMENT_API_URL ?? "https://api.toornament.com";
+const REQUEST_TIMEOUT_MS = 15000;
+/** A token is renewed a little before it expires. */
+const TOKEN_MARGIN_MS = 5 * 60 * 1000;
+
+let cachedToken: { clientId: string; token: string; expiresAt: number } | null = null;
+/** Toornament match of each match in progress, so that it is not looked for at every round. */
+const resolvedMatches: Map<string, ResolvedMatch> = new Map();
+/** Last data sent for each game and match, so that the same data is not sent twice. */
+const sentPayloads: Map<string, string> = new Map();
+/** The reports of a match are sent one after the other. */
+const reportQueues: Map<string, Promise<void>> = new Map();
+const pendingLiveReports: Set<string> = new Set();
 
 /** Déduit le nombre de maps (max_maps) d'un objet `format` Toornament (match ou stage), sinon null. */
 export function maxMapsFromFormat(fmt: any): number | null {
@@ -28,250 +43,290 @@ export function maxMapsFromFormat(fmt: any): number | null {
   return null;
 }
 
-export default
-    async function update_toornament_match(
-        toornament_id: number,
-        match_id: number | string,
-        team1_id: number,
-        team2_id: number,
-        num_maps: number,
-        winner: string | null = null
-    ): Promise<void> {
+/** MatchZy sends the winner "none" both for a draw and for a match stopped by an admin: it is only a draw when every
+ * map was played to its end.
+ */
+export async function getSeriesOutcome(
+  matchId: number | string,
+  maxMaps: number,
+  winner: string | null | undefined
+): Promise<SeriesOutcome> {
+  if (winner === "team1" || winner === "team2") return winner;
+  if (winner == null) return null;
+  const ended: RowDataPacket[] = await db.query(
+    "SELECT COUNT(*) AS cnt FROM map_stats WHERE match_id = ? AND end_time IS NOT NULL",
+    [matchId]
+  );
+  return Number(ended[0].cnt) >= (Number(maxMaps) || 1) ? "draw" : null;
+}
 
+async function getToken(): Promise<string> {
+  const clientId: string = getSetting("toornament.clientId");
+  const clientSecret: string = getSetting("toornament.clientSecret");
+  if (!clientId || !clientSecret || !getSetting("toornament.apiKey")) {
+    throw new Error("Missing Toornament credentials in settings");
+  }
+  if (cachedToken?.clientId === clientId && cachedToken.expiresAt > Date.now()) return cachedToken.token;
+  const response: Response = await fetch(`${API_URL}/oauth/v2/token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "client_credentials",
+      client_id: clientId,
+      client_secret: clientSecret,
+      scope: "organizer:admin organizer:view organizer:result organizer:participant"
+    }),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+  });
+  const data = await response.json() as ToornamentTokenResponse;
+  if (!data.access_token) throw new Error("Toornament Auth Failed");
+  cachedToken = {
+    clientId,
+    token: data.access_token,
+    expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000 - TOKEN_MARGIN_MS
+  };
+  return data.access_token;
+}
 
-    const clientId: string = getSetting("toornament.clientId");
-    const clientSecret: string = getSetting("toornament.clientSecret");
-    const apiKey: string = getSetting("toornament.apiKey");
+/** Calls the organizer API. The token is renewed once if it is refused. */
+async function callToornament(
+  path: string,
+  options: { body?: object; range?: string } = {},
+  isRetry: boolean = false
+): Promise<Response> {
+  const headers: Record<string, string> = {
+    "Authorization": `Bearer ${await getToken()}`,
+    "x-api-key": getSetting("toornament.apiKey"),
+    "Content-Type": "application/json"
+  };
+  if (options.range) headers["Range"] = options.range;
+  const response: Response = await fetch(`${API_URL}/organizer/v2${path}`, {
+    method: options.body ? "PATCH" : "GET",
+    headers,
+    body: options.body ? JSON.stringify(options.body) : undefined,
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+  });
+  if (response.status === 401 && !isRetry) {
+    cachedToken = null;
+    return callToornament(path, options, true);
+  }
+  return response;
+}
 
-    if (!clientId || !clientSecret || !apiKey) {
-        throw new Error("Missing Toornament credentials in settings");
-    }
+/** Sends the first body that Toornament accepts: some disciplines have no `map` property. */
+async function patchToornament(path: string, bodies: object[]): Promise<void> {
+  const key: string = path;
+  const payload: string = JSON.stringify(bodies[0]);
+  if (sentPayloads.get(key) === payload) return;
+  let response: Response | null = null;
+  for (const body of bodies) {
+    response = await callToornament(path, { body });
+    if (response.status !== 400) break;
+  }
+  if (!response!.ok) {
+    throw new Error(`HTTP ${response!.status} for ${path}: ${(await response!.text()).substring(0, 300)}`);
+  }
+  sentPayloads.set(key, payload);
+}
 
-    let sql: string = "SELECT challonge_team_id FROM team WHERE id = ?";
-    const team1ToornamentId: RowDataPacket[] = await db.query(sql, [team1_id]);
-    const team2ToornamentId: RowDataPacket[] = await db.query(sql, [team2_id]);
-
-
-    if (!team1ToornamentId[0] || !team2ToornamentId[0]) {
-        console.warn(`Toornament: team not found in DB (team1_id=${team1_id}, team2_id=${team2_id})`);
-        return;
-    }
-
-    const team1Id = team1ToornamentId[0].challonge_team_id;
-    const team2Id = team2ToornamentId[0].challonge_team_id;
-
-
-
-    const tokenResponse = await fetch("https://api.toornament.com/oauth/v2/token", {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({
-            grant_type: "client_credentials",
-            client_id: clientId,
-            client_secret: clientSecret,
-            scope: 'organizer:admin organizer:view organizer:result organizer:participant'
-        }),
-    });
-
-    const tokenData = await tokenResponse.json() as ToornamentTokenResponse;
-    if (!tokenData.access_token) throw new Error("Toornament Auth Failed");
-
-    // Get info of the current open match with the two IDs.
-    let toornamentResponse = await fetch(
-        "https://api.toornament.com/organizer/v2/matches?tournament_ids=" +
-        toornament_id +
-        "&participant_ids=" +
-        team1Id + "," + team2Id +
+/** Finds the Toornament match of a match: the one it was created from, else the open match between its two teams. */
+async function resolveMatch(
+  tournamentId: string,
+  matchId: string,
+  toornamentId: string | null,
+  team1Id: string,
+  team2Id: string
+): Promise<ResolvedMatch | null> {
+  const known = resolvedMatches.get(matchId);
+  if (known) return known;
+  const hasBothTeams = (match: ToornamentMatch): boolean => {
+    const ids: string[] = (match.opponents ?? []).map((opp) => String(opp.participant?.id ?? ""));
+    return ids.includes(team1Id) && ids.includes(team2Id);
+  };
+  let target: ToornamentMatch | undefined;
+  if (toornamentId) {
+    const response = await callToornament(`/matches/${encodeURIComponent(toornamentId)}`);
+    if (!response.ok) throw new Error(`HTTP ${response.status} for match ${toornamentId}`);
+    const linked = await response.json() as ToornamentMatch;
+    if (hasBothTeams(linked)) target = linked;
+  } else {
+    const response = await callToornament(
+      `/matches?tournament_ids=${tournamentId}&participant_ids=${team1Id},${team2Id}` +
         "&statuses=pending,running&sort=structure",
-        {
-            headers: {
-                "Authorization": `Bearer ${tokenData.access_token}`,
-                "x-api-key": apiKey,
-                "Range": `matches=0-99`
-            }
-        }
+      { range: "matches=0-99" }
     );
-
-    const matches = await toornamentResponse.json() as ToornamentMatch[];
-
-    const targetMatch = matches.find(match => {
-        const participants = match.opponents.map((opp: any) => opp.participant?.id);
-        return participants.includes(team1Id) && participants.includes(team2Id);
-    });
-
-    if (!targetMatch) {
-        console.warn("No active match found with the 2 teams");
-        return;
+    if (!response.ok) throw new Error(`HTTP ${response.status} for the matches of tournament ${tournamentId}`);
+    const open = (await response.json() as ToornamentMatch[]).filter(hasBothTeams);
+    if (open.length) {
+      // The teams can meet several times: leave out the matches that belong to another match of ours.
+      const taken: RowDataPacket[] = await db.query(
+        "SELECT toornament_id FROM `match` WHERE toornament_id IN (?) AND id <> ?",
+        [open.map((match) => match.id), matchId]
+      );
+      const takenIds: Set<string> = new Set(taken.map((row) => String(row.toornament_id)));
+      target = open.find((match) => !takenIds.has(String(match.id)));
     }
+  }
+  if (!target) {
+    console.warn(`[Toornament] No match found for match ${matchId} with its 2 teams`);
+    return null;
+  }
+  const resolved: ResolvedMatch = {
+    id: String(target.id),
+    team1First: String(target.opponents[0].participant?.id) === team1Id
+  };
+  resolvedMatches.set(matchId, resolved);
+  return resolved;
+}
 
+/** Maps of the series that are already known, in order: the picks of the veto, or the maps set without a veto. */
+async function getPlannedMaps(matchId: string, match: RowDataPacket, maxMaps: number): Promise<string[]> {
+  const pool: string[] = String(match.veto_mappool ?? "").split(/[\s,]+/).filter(Boolean);
+  const vetoes: RowDataPacket[] = await db.query(
+    "SELECT map, pick_or_veto FROM veto WHERE match_id = ? ORDER BY id",
+    [matchId]
+  );
+  const picks: string[] = vetoes.filter((v) => v.pick_or_veto === "pick").map((v) => v.map);
+  if (!picks.length && match.skip_veto) return pool.slice(0, maxMaps);
+  return picks.slice(0, maxMaps);
+}
 
-    const sqlMaps: string = "SELECT map_name, team1_score, team2_score, map_number, winner FROM map_stats WHERE match_id = ? ORDER BY map_number ASC";
-    const mapsFromDb: any[] = await db.query(sqlMaps, [match_id]);
+/** Forgets what is known of the Toornament match of a match: it is over, or no longer linked. */
+export function forgetToornamentMatch(matchId: number | string): void {
+  const key: string = String(matchId);
+  const resolved = resolvedMatches.get(key);
+  if (!resolved) return;
+  resolvedMatches.delete(key);
+  const path = `/matches/${encodeURIComponent(resolved.id)}`;
+  for (const sent of [...sentPayloads.keys()]) {
+    if (sent === path || sent.startsWith(`${path}/`)) sentPayloads.delete(sent);
+  }
+}
 
-    const tMatchOpponent1Id = targetMatch.opponents[0].participant?.id;
+async function reportMatch(tournamentId: string, matchId: string, winner: string | null): Promise<void> {
+  const matches: RowDataPacket[] = await db.query(
+    "SELECT team1_id, team2_id, max_maps, skip_veto, veto_mappool, toornament_id, toornament_unlinked, end_time, cancelled " +
+      "FROM `match` WHERE id = ?",
+    [matchId]
+  );
+  const match = matches[0];
+  if (!match || match.toornament_unlinked) return;
+  // A round that arrives late must not reopen a match whose result was sent.
+  if (winner === null && (match.end_time || match.cancelled)) return;
 
+  const teams: RowDataPacket[] = await db.query(
+    "SELECT id, challonge_team_id FROM team WHERE id IN (?, ?)",
+    [match.team1_id, match.team2_id]
+  );
+  const participantOf = (teamId: number): string | null => {
+    const id = teams.find((team) => team.id == teamId)?.challonge_team_id;
+    return id ? String(id) : null;
+  };
+  const team1Id = participantOf(match.team1_id);
+  const team2Id = participantOf(match.team2_id);
+  if (!team1Id || !team2Id) {
+    console.warn(`[Toornament] A team of match ${matchId} has no Toornament participant`);
+    return;
+  }
+  const target = await resolveMatch(
+    tournamentId,
+    matchId,
+    match.toornament_id ? String(match.toornament_id) : null,
+    team1Id,
+    team2Id
+  );
+  if (!target) return;
+  const matchPath = `/matches/${encodeURIComponent(target.id)}`;
 
-    for (const map of mapsFromDb) {
-        const gameNumber = map.map_number + 1;
+  const maxMaps: number = Number(match.max_maps) || 1;
+  const outcome: SeriesOutcome = await getSeriesOutcome(matchId, maxMaps, winner);
+  const maps: RowDataPacket[] = await db.query(
+    "SELECT map_name, team1_score, team2_score, map_number, winner, end_time FROM map_stats WHERE match_id = ? ORDER BY map_number ASC",
+    [matchId]
+  );
+  const planned: string[] = await getPlannedMaps(matchId, match, maxMaps);
 
-        let scoreOpponent1: number;
-        let scoreOpponent2: number;
-        let resultOpponent1: "win" | "loss" | "draw" | null = null;
-        let resultOpponent2: "win" | "loss" | "draw" | null = null;
-
-        if (team1Id === tMatchOpponent1Id) {
-            scoreOpponent1 = map.team1_score;
-            scoreOpponent2 = map.team2_score;
-
-            if (map.winner) {
-                resultOpponent1 = (map.winner === team1_id) ? "win" : "loss";
-                resultOpponent2 = (resultOpponent1 === "win") ? "loss" : "win";
-            }
-        } else {
-            scoreOpponent1 = map.team2_score;
-            scoreOpponent2 = map.team1_score;
-
-            if (map.winner) {
-                resultOpponent1 = (map.winner === team2_id) ? "win" : "loss";
-                resultOpponent2 = (resultOpponent1 === "win") ? "loss" : "win";
-            }
-        }
-
-        await fetch(
-            `https://api.toornament.com/organizer/v2/matches/${targetMatch.id}/games/${gameNumber}`,
-            {
-                method: "PATCH",
-                headers: {
-                    "Authorization": `Bearer ${tokenData.access_token}`,
-                    "x-api-key": apiKey,
-                    "Content-Type": "application/json"
-                },
-                body: JSON.stringify({
-                    opponents: [
-                        {
-                            score: scoreOpponent1,
-                            result: resultOpponent1
-                        },
-                        {
-                            score: scoreOpponent2,
-                            result: resultOpponent2
-                        }
-                    ],
-                    properties: {
-                        map: map.map_name
-                    }
-                })
-            }
-        );
-
+  /** Opponents in the order of Toornament. */
+  const opponents = (score1: number, score2: number, result: SeriesOutcome): object[] => {
+    const resultOf = (team: "team1" | "team2"): ToornamentResult =>
+      result === null || result === "draw" ? result : result === team ? "win" : "loss";
+    const both = [
+      { score: score1, result: resultOf("team1") },
+      { score: score2, result: resultOf("team2") }
+    ];
+    return target.team1First ? both : both.reverse();
+  };
+  /** A game that cannot be updated must not prevent the update of the others and of the match. */
+  const updateGame = async (index: number, bodies: object[]): Promise<void> => {
+    try {
+      await patchToornament(`${matchPath}/games/${index + 1}`, bodies);
+    } catch (err) {
+      console.error(`[Toornament] Game ${index + 1} of match ${matchId}: ${(err as Error).message}`);
     }
+  };
 
-    // --- MISE À JOUR DU SCORE GLOBAL DU MATCH ---
+  let team1Maps = 0;
+  let team2Maps = 0;
+  for (const map of maps) {
+    let result: SeriesOutcome = null;
+    if (map.winner != null && map.winner == match.team1_id) result = "team1";
+    else if (map.winner != null && map.winner == match.team2_id) result = "team2";
+    else if (map.end_time) result = "draw";
+    if (result === "team1") team1Maps++;
+    if (result === "team2") team2Maps++;
+    const score = { opponents: opponents(map.team1_score ?? 0, map.team2_score ?? 0, result) };
+    const status = result === null ? "running" : "completed";
+    const mapName = map.map_name || planned[map.map_number];
+    await updateGame(map.map_number, [
+      { status, ...score, ...(mapName && { properties: { map: mapName } }) },
+      { status, ...score },
+      score
+    ]);
+  }
+  for (let index = 0; index < planned.length; index++) {
+    if (maps.some((map) => map.map_number === index)) continue;
+    await updateGame(index, [{ properties: { map: planned[index] } }]);
+  }
 
-    let matchScore1 = 0;
-    let matchScore2 = 0;
-    let matchResult1: "win" | "loss" | "draw" | null = null;
-    let matchResult2: "win" | "loss" | "draw" | null = null;
+  // The score of a BO1 is the one of its map, otherwise the number of maps won.
+  const isSingleMap: boolean = maxMaps === 1;
+  await patchToornament(matchPath, [{
+    opponents: opponents(
+      isSingleMap ? maps[0]?.team1_score ?? 0 : team1Maps,
+      isSingleMap ? maps[0]?.team2_score ?? 0 : team2Maps,
+      outcome
+    )
+  }]);
+}
 
-    if (num_maps === 1) {
-        // Cas BO1 : Le score du match est le score de la map
-        if (team1Id === tMatchOpponent1Id) {
-            matchScore1 = mapsFromDb[0]?.team1_score || 0;
-            matchScore2 = mapsFromDb[0]?.team2_score || 0;
-        } else {
-            matchScore1 = mapsFromDb[0]?.team2_score || 0;
-            matchScore2 = mapsFromDb[0]?.team1_score || 0;
-        }
-    } else {
-        // Cas BOx : On compte les victoires de maps
-        mapsFromDb.forEach(m => {
-            if (m.winner) {
-                if (m.winner === team1_id) {
-                    team1Id === tMatchOpponent1Id ? matchScore1++ : matchScore2++;
-                } else if (m.winner === team2_id) {
-                    team1Id === tMatchOpponent1Id ? matchScore2++ : matchScore1++;
-                }
-            }
-        });
+/** Reports a match to Toornament: the score of every map, round by round, then the result of the series.
+ * It never throws. The reports of a match are sent in order, and the rounds that end while one is waiting share it.
+ * @param {string} tournamentId - The Toornament tournament.
+ * @param {number | string} match_id - The internal ID of the match.
+ * @param {string | null} [winner = null] - Winner sent by the game server at the end of the series, null before that.
+ */
+export default function update_toornament_match(
+  tournamentId: string,
+  match_id: number | string,
+  winner: string | null = null
+): Promise<void> {
+  const key: string = String(match_id);
+  const isLive: boolean = winner === null;
+  const last: Promise<void> = reportQueues.get(key) ?? Promise.resolve();
+  if (isLive) {
+    if (pendingLiveReports.has(key)) return last;
+    pendingLiveReports.add(key);
+  }
+  const report: Promise<void> = last.then(async () => {
+    if (isLive) pendingLiveReports.delete(key);
+    try {
+      await reportMatch(tournamentId, key, winner);
+    } catch (err) {
+      console.error(`[Toornament] Match ${key}: ${(err as Error).message}`);
     }
-
-    if (winner) {
-        if (winner === "team1") {
-            matchResult1 = (team1Id === tMatchOpponent1Id) ? "win" : "loss";
-            matchResult2 = (matchResult1 === "win") ? "loss" : "win";
-        } else {
-            matchResult1 = (team1Id === tMatchOpponent1Id) ? "loss" : "win";
-            matchResult2 = (matchResult1 === "win") ? "loss" : "win";
-        }
-    }
-
-    await fetch(
-        `https://api.toornament.com/organizer/v2/matches/${targetMatch.id}`,
-        {
-            method: "PATCH",
-            headers: {
-                "Authorization": `Bearer ${tokenData.access_token}`,
-                "x-api-key": apiKey,
-                "Content-Type": "application/json"
-            },
-            body: JSON.stringify({
-                opponents: [
-                    {
-                        score: matchScore1,
-                        result: matchResult1
-                    },
-                    {
-                        score: matchScore2,
-                        result: matchResult2
-                    }
-                ]
-            })
-        }
-    );
-
-    const sqlMatchInfo: string = "SELECT veto_mappool FROM `match` WHERE id = ?";
-    const matchInfo: RowDataPacket[] = await db.query(sqlMatchInfo, [match_id]);
-
-    let mapsPlanned: string[] = [];
-    const rawMappool = matchInfo[0]?.veto_mappool?.trim();
-
-    const sqlVetoPicks = "SELECT map FROM veto WHERE match_id = ? AND pick_or_veto = 'pick' ORDER BY id";
-    const vetoPicks: RowDataPacket[] = await db.query(sqlVetoPicks, [match_id]);
-
-    if (vetoPicks.length > 0) {
-        mapsPlanned = vetoPicks.map(v => v.map);
-    } else if (rawMappool) {
-        mapsPlanned = rawMappool.split(/\s+/);
-    }
-
-    if (mapsPlanned.length > 0) {
-
-        for (let i = 0; i < mapsPlanned.length; i++) {
-            const gameNumber = i + 1;
-            const mapName = mapsPlanned[i];
-
-            const hasStats = mapsFromDb.some(m => m.map_number === i);
-
-            if (!hasStats) {
-
-                await fetch(
-                    `https://api.toornament.com/organizer/v2/matches/${targetMatch.id}/games/${gameNumber}`,
-                    {
-                        method: "PATCH",
-                        headers: {
-                            "Authorization": `Bearer ${tokenData.access_token}`,
-                            "x-api-key": apiKey,
-                            "Content-Type": "application/json"
-                        },
-                        body: JSON.stringify({
-                            properties: {
-                                map: mapName
-                            }
-                        })
-                    }
-                );
-            }
-        }
-    }
-
+    if (!isLive) forgetToornamentMatch(key);
+    if (reportQueues.get(key) === report) reportQueues.delete(key);
+  });
+  reportQueues.set(key, report);
+  return report;
 }

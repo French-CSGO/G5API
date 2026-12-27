@@ -17,6 +17,8 @@ import { createServer } from 'http';
 import config from 'config';
 import { initDiscord } from '../src/services/discord.js';
 import { initTwitch } from '../src/services/twitch.js';
+import { importPanelFromSettings } from '../src/services/pterodactyl.js';
+import { startDathostSweep } from '../src/services/dathost.js';
 import { loadSettings } from '../src/services/settings.js';
 import { startPreVetoTimerSweep } from '../src/services/prevetoservice.js';
 
@@ -42,7 +44,9 @@ server.on('error', onError);
 server.on('listening', onListening);
 
 // Chargement des paramètres DB avant init des services
-loadSettings().then(() => {
+loadSettings().then(async () => {
+  await importPanelFromSettings();
+  startDathostSweep();
   initDiscord();
   initTwitch();
 });

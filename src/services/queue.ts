@@ -9,7 +9,7 @@ import { claimServer, releaseServer } from "./serverreservation.js";
 import GameServer from "../utility/serverrcon.js";
 import GlobalEmitter from "../utility/emitter.js";
 import { generate } from "randomstring";
-import { startAndWait, isEnabled as pterodactylEnabled } from "./pterodactyl.js";
+import { startAndWait, isPterodactylServer } from "./pterodactyl.js";
 
 const redis = createClient({ url: config.get("server.redisUrl") });
 const DEFAULT_TTL_SECONDS: number =
@@ -200,12 +200,12 @@ export class QueueService {
     try {
       if (ownerUserId && ownerUserId > 0) {
         candidates = await db.query(
-          "SELECT id, ip_string, port, rcon_password, pterodactyl_id FROM game_server WHERE (public_server=1 OR user_id = ?) AND in_use=0",
+          "SELECT id, ip_string, port, rcon_password, pterodactyl_id, pterodactyl_panel_id FROM game_server WHERE (public_server=1 OR user_id = ?) AND in_use=0",
           [ownerUserId]
         );
       } else {
         candidates = await db.query(
-          "SELECT id, ip_string, port, rcon_password, pterodactyl_id FROM game_server WHERE public_server=1 AND in_use=0"
+          "SELECT id, ip_string, port, rcon_password, pterodactyl_id, pterodactyl_panel_id FROM game_server WHERE public_server=1 AND in_use=0"
         );
       }
     } catch (err) {
@@ -219,9 +219,9 @@ export class QueueService {
       try {
         isClaimed = await claimServer(cand.id);
         if (!isClaimed) continue;
-        if (pterodactylEnabled() && cand.pterodactyl_id) {
+        if (isPterodactylServer(cand)) {
           (GlobalEmitter as any).emit("queue:starting", { slug });
-          await startAndWait(cand.pterodactyl_id, cand.ip_string, cand.port, cand.rcon_password);
+          await startAndWait(cand);
         }
 
         const newServer: GameServer = new GameServer(
@@ -282,10 +282,7 @@ export class QueueService {
               [matchId]
             );
             await db.query("DELETE FROM `match` WHERE id = ?", [matchId]);
-            await db.query(
-              "UPDATE game_server SET in_use = 0 WHERE id = ?",
-              [cand.id]
-            );
+            await releaseServer(cand.id);
             continue;
           }
 
@@ -308,10 +305,7 @@ export class QueueService {
               [matchId]
             );
             await db.query("DELETE FROM `match` WHERE id = ?", [matchId]);
-            await db.query(
-              "UPDATE game_server SET in_use = 0 WHERE id = ?",
-              [cand.id]
-            );
+            await releaseServer(cand.id);
           } catch {
             // ignore cleanup errors
           }
