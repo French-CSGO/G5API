@@ -9,7 +9,7 @@ import pkg from 'aes-js';
 const { utils, ModeOfOperation } = pkg;
 
 /** Crypto for assigning random  */
-import { randomBytes, createHash, timingSafeEqual } from "crypto";
+import { randomBytes, timingSafeEqual } from "crypto";
 
 /** Config to get database key.
  * @const
@@ -584,10 +584,10 @@ class Utils {
    */
   static secretsMatch(provided: unknown, expected: unknown): boolean {
     if (typeof provided !== "string" || typeof expected !== "string" || !expected) return false;
-    // Digests have the same length whatever the input is, as timingSafeEqual requires.
-    const digest = (value: string): Uint8Array =>
-      new Uint8Array(createHash("sha256").update(value, "utf8").digest());
-    return timingSafeEqual(digest(provided), digest(expected));
+    const providedBytes: Uint8Array = new TextEncoder().encode(provided);
+    const expectedBytes: Uint8Array = new TextEncoder().encode(expected);
+    // timingSafeEqual needs equal lengths. The length of a key is not a secret.
+    return providedBytes.length === expectedBytes.length && timingSafeEqual(providedBytes, expectedBytes);
   }
 
   /**
