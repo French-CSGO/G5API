@@ -376,7 +376,7 @@ describe('Discord channels of a season', () => {
   beforeAll(async () => {
     globalThis.fetch = async (url, init) => {
       if (String(url).startsWith(API)) return realFetch(url, init);
-      if (String(url).startsWith("https://api.challonge.com")) {
+      if (new URL(url).hostname === "api.challonge.com") {
         const answer = challonge[new URL(url).pathname.split("/").pop()];
         return new Response(JSON.stringify({ data: answer ?? [] }), { status: answer ? 200 : 500 });
       }
