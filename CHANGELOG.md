@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Features
+- **Discord** : salon des prochains matchs à lancer propre à une saison Toornament ou Challonge (`schedule` dans `/seasons/:id/discord`), tenu à jour dans un seul message. Une liste trop longue pour Discord est raccourcie au lieu d'être refusée. Avec un webhook, le bot n'est pas nécessaire
 - **Challonge** : plusieurs clés API (`/settings/challonge/keys`, super admins). Quand la limite de la clé en cours est atteinte (erreur 429), la requête est relancée avec la suivante, et la clé épuisée est supprimée. Si aucune clé ne passe, aucune n'est supprimée
 - **TeamSpeak** : salons de toutes les équipes d'une saison (`GET /integrations/teamspeak/seasons/:id`), enregistrés en une fois (`PUT /integrations/teamspeak/teams`)
 - **Pause depuis le panel** : pause technique que seuls le panel ou un admin peuvent lever, hors quota des équipes (`matchzy_pause` de MatchZy 0.9.5) ; pause admin comme avant avec une version plus ancienne. Si le serveur refuse, la raison est donnée
