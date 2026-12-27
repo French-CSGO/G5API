@@ -86,7 +86,7 @@ const DISCORD_WEBHOOK_HOSTS = new Set([
   "canary.discordapp.com",
 ]);
 /** A webhook, or one of its messages. */
-const DISCORD_WEBHOOK_PATH_RE = /^\/api\/webhooks\/(\d{17,20}\/[\w-]+(?:\/messages\/\w+)?)$/;
+const DISCORD_WEBHOOK_PATH_RE = /^\/api\/webhooks\/(\d{17,20})\/([\w-]+)(?:\/messages\/(\w+))?$/;
 /** Name of a target for the logs, without the token of a webhook. */
 const targetLabel = (target: string): string => target.split("/").slice(0, 6).join("/");
 const isWebhook = (target: string): boolean => target.startsWith(WEBHOOK_PREFIX);
@@ -103,8 +103,15 @@ function normalizeWebhookUrl(url: string): string {
   }
   const webhook = parsed.pathname.match(DISCORD_WEBHOOK_PATH_RE);
   if (!webhook) throw new Error("Expected a Discord webhook URL.");
-  // The parameters are kept: "wait" gives the ID of the message, "thread_id" chooses a thread.
-  return WEBHOOK_PREFIX + webhook[1] + parsed.search;
+  // Written again from its parts, so that the address is always the one of Discord.
+  const [id, token, messageId] = webhook.slice(1).map((part) => part && encodeURIComponent(part));
+  // "wait" gives the ID of the message, "thread_id" chooses a thread.
+  const params: string = ["wait", "thread_id"]
+    .filter((name) => parsed.searchParams.has(name))
+    .map((name) => `${name}=${encodeURIComponent(parsed.searchParams.get(name)!)}`)
+    .join("&");
+  const message: string = messageId ? `/messages/${messageId}` : "";
+  return `https://discord.com/api/webhooks/${id}/${token}${message}${params && `?${params}`}`;
 }
 
 /** A webhook may notify everyone: the name of a team must not. */
