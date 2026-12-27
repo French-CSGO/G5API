@@ -7,6 +7,7 @@ import { db } from "../services/db.js";
 import { getSetting } from "./settings.js";
 import { ToornamentTokenResponse } from "../types/toornament/ToornamentTokenResponse.js";
 import { ToornamentMatch } from "../types/toornament/ToornamentMatch.js";
+import { ToornamentParticipant } from "../types/toornament/ToornamentParticipant.js";
 import { ToornamentGame } from "../types/toornament/ToornamentGame.js";
 import { ToornamentTournament } from "../types/toornament/ToornamentTournament.js";
 
@@ -153,6 +154,15 @@ export function isCs2Tournament(tournament: ToornamentTournament): boolean {
 /** Tournaments of the Toornament application, the latest first. */
 export async function listTournaments(): Promise<ToornamentTournament[]> {
   return listAll<ToornamentTournament>("/tournaments?sort=scheduled_desc", "tournaments", 50);
+}
+
+/** Teams registered in a tournament. */
+export async function listParticipants(tournamentId: string): Promise<ToornamentParticipant[]> {
+  return listAll<ToornamentParticipant>(
+    `/participants?tournament_ids=${encodeURIComponent(tournamentId)}`,
+    "participants",
+    50
+  );
 }
 
 /** Maps of a match with their score. Null when the match is not one of the tournament. */

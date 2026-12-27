@@ -9,6 +9,7 @@ import { db } from "../services/db.js";
 import { createDathostServer, getDathostServerStatus, isDathostEnabled } from "../services/dathost.js";
 import { listPanelServers } from "../services/pterodactyl.js";
 import { listTeamSpeakChannels } from "../services/teamspeak.js";
+import { listParticipants } from "../services/toornament.js";
 import Utils from "../utility/utils.js";
 
 const router: Router = Router();
@@ -259,6 +260,136 @@ router.put(
       req.params.team_id
     ]);
     if (!updated.affectedRows) return res.status(404).json({ message: "Team does not exist." });
+    return res.json({ message: "Saved." });
+  })
+);
+
+class ChannelUsedError extends Error {
+  constructor(public readonly team: string) {
+    super(`This channel is already used by ${team}.`);
+  }
+}
+
+interface TeamChannel {
+  id: number;
+  serverId: number | null;
+  channelId: number | null;
+}
+
+/** Teams of a season: added to it, in one of its matches, or registered in its Toornament tournament. */
+async function getSeasonTeamIds(season: RowDataPacket): Promise<number[]> {
+  const rows: RowDataPacket[] = await db.query(
+    "SELECT teams_id AS id FROM teams_seasons WHERE season_id = ? " +
+      "UNION SELECT team1_id FROM `match` WHERE season_id = ? UNION SELECT team2_id FROM `match` WHERE season_id = ?",
+    [season.id, season.id, season.id]
+  );
+  const ids: Set<number> = new Set(rows.filter((row) => row.id).map((row) => Number(row.id)));
+  const tournamentId: string | undefined = String(season.challonge_url ?? "").match(/^t:(\d+)$/)?.[1];
+  if (tournamentId) {
+    try {
+      const participants = await listParticipants(tournamentId);
+      if (participants.length) {
+        const teams: RowDataPacket[] = await db.query("SELECT id FROM team WHERE challonge_team_id IN (?)", [
+          participants.map((participant) => String(participant.id))
+        ]);
+        for (const team of teams) ids.add(team.id);
+      }
+    } catch (err) {
+      // The teams already known are enough to go on.
+      console.error(`[Toornament] Teams of season ${season.id}: ${(err as Error).message}`);
+    }
+  }
+  return [...ids];
+}
+
+/**
+ * @swagger
+ *
+ * /integrations/teamspeak/seasons/:season_id:
+ *   get:
+ *     description: >
+ *       TeamSpeak server and channel of every team of a season, and in "others" the teams out of the season that have a
+ *       channel. Admins only.
+ *     tags: [integrations]
+ * /integrations/teamspeak/teams:
+ *   put:
+ *     description: >
+ *       Sets the TeamSpeak channel of several teams at once: { teams: [{ id, server_id, channel_id }] }, with null for none.
+ *       All are saved, or none: 409 when a channel would have two teams. Admins only.
+ *     tags: [integrations]
+ */
+router.get(
+  "/teamspeak/seasons/:season_id",
+  admins,
+  handle(async (req, res) => {
+    const seasons: RowDataPacket[] = await db.query("SELECT id, name, challonge_url FROM season WHERE id = ?", [
+      req.params.season_id
+    ]);
+    if (!seasons.length) return res.status(404).json({ message: "Season does not exist." });
+    const ids: number[] = await getSeasonTeamIds(seasons[0]);
+    const teams: RowDataPacket[] = await db.query(
+      "SELECT id, name, tag, ts_server_id AS server_id, ts_channel_id AS channel_id FROM team " +
+        "WHERE id IN (?) OR (ts_server_id IS NOT NULL AND ts_channel_id IS NOT NULL) ORDER BY name, id",
+      [ids.length ? ids : [0]]
+    );
+    const inSeason: Set<number> = new Set(ids);
+    return res.json({
+      season: { id: seasons[0].id, name: seasons[0].name },
+      teams: teams.filter((team) => inSeason.has(team.id)),
+      others: teams.filter((team) => !inSeason.has(team.id))
+    });
+  })
+);
+
+router.put(
+  "/teamspeak/teams",
+  admins,
+  handle(async (req, res) => {
+    const body: any[] = Array.isArray(req.body?.teams) ? req.body.teams : [];
+    if (!body.length || body.length > 1000) return res.status(400).json({ message: "No team to save." });
+    const teams: TeamChannel[] = body.map((team) => {
+      const serverId: number | null = Number(team?.server_id) || null;
+      return { id: Number(team?.id), serverId, channelId: serverId ? Number(team?.channel_id) || null : null };
+    });
+    const ids: number[] = teams.map((team) => team.id);
+    if (ids.some((id) => !Number.isInteger(id)) || new Set(ids).size !== ids.length) {
+      return res.status(400).json({ message: "Invalid teams." });
+    }
+    if (teams.some((team) => team.serverId && !team.channelId)) {
+      return res.status(400).json({ message: "Choose a channel." });
+    }
+    const found: RowDataPacket[] = await db.query("SELECT id FROM team WHERE id IN (?)", [ids]);
+    if (found.length !== ids.length) return res.status(404).json({ message: "Team does not exist." });
+    const chosen: TeamChannel[] = teams.filter((team) => team.serverId);
+    const serverIds: number[] = [...new Set(chosen.map((team) => team.serverId!))];
+    if (serverIds.length) {
+      const servers: RowDataPacket[] = await db.query("SELECT id FROM teamspeak_server WHERE id IN (?)", [serverIds]);
+      if (servers.length !== serverIds.length) {
+        return res.status(404).json({ message: "TeamSpeak server not found." });
+      }
+    }
+
+    try {
+      await db.transaction(async (query) => {
+        // All are cleared first: two teams can exchange their channels.
+        await query("UPDATE team SET ts_server_id = NULL, ts_channel_id = NULL WHERE id IN (?)", [ids]);
+        for (const team of chosen) {
+          const owners: RowDataPacket[] = await query(
+            "SELECT name FROM team WHERE ts_server_id = ? AND ts_channel_id = ?",
+            [team.serverId, team.channelId]
+          );
+          if (owners.length) throw new ChannelUsedError(owners[0].name);
+          await query("UPDATE team SET ts_server_id = ?, ts_channel_id = ? WHERE id = ?", [
+            team.serverId,
+            team.channelId,
+            team.id
+          ]);
+        }
+      });
+    } catch (err) {
+      if (!(err instanceof ChannelUsedError)) throw err;
+      return res.status(409).json({ message: err.message, team: err.team });
+    }
     return res.json({ message: "Saved." });
   })
 );

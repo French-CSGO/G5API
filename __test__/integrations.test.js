@@ -20,6 +20,7 @@ const fakeApi = createServer((req, res) => {
 await new Promise((resolve) => fakeApi.listen(0, "127.0.0.1", resolve));
 const API = `http://127.0.0.1:${fakeApi.address().port}`;
 process.env.DATHOST_API_URL = `${API}/dathost`;
+process.env.TOORNAMENT_API_URL = `${API}/toornament`;
 process.env.DATHOST_POLL_MS = "20";
 process.env.MATCHZY_RELEASE_URL = `${API}/release`;
 
@@ -131,6 +132,48 @@ describe('TeamSpeak', () => {
     await request.put(`/integrations/teamspeak/teams/${teamIds[0]}`).send({ server_id: null }).expect(403);
   });
 
+  it('Sets the channels of all the teams of a season.', async () => {
+    await loginAs(1, 0);
+    const [a, b] = teamIds;
+    const out = await insert("team", { user_id: userId, name: "Out", ts_server_id: tsId, ts_channel_id: 9 });
+    const added = await insert("team", { user_id: userId, name: "Added" });
+    const registered = await insert("team", { user_id: userId, name: "Registered", challonge_team_id: 8801 });
+    await insert("teams_seasons", { season_id: seasonId, teams_id: added });
+    await db.query("UPDATE season SET is_challonge = 1, challonge_url = 't:88' WHERE id = ?", [seasonId]);
+    const read = async () => (await request.get(`/integrations/teamspeak/seasons/${seasonId}`).expect(200)).body;
+    // Without an answer from Toornament, the other teams are still there.
+    expect((await read()).teams.map((t) => t.id)).toEqual([added, a, b]);
+    await setSettings({ "toornament.clientId": "x", "toornament.clientSecret": "x", "toornament.apiKey": "x" });
+    answers["POST /toornament/oauth/v2/token"] = { access_token: "T", expires_in: 3600 };
+    answers["GET /toornament/organizer/v2/participants"] = [200, [{ id: "8801", name: "Registered" }]];
+    const season = await read();
+    expect(season.teams.map((t) => [t.id, t.channel_id])).toEqual([[added, null], [a, 7], [b, 8], [registered, null]]);
+    expect(season.others).toEqual([{ id: out, name: "Out", tag: null, server_id: tsId, channel_id: 9 }]);
+    await db.query("UPDATE season SET is_challonge = 0, challonge_url = NULL WHERE id = ?", [seasonId]);
+
+    const save = (...teams) => request.put("/integrations/teamspeak/teams").send({ teams: teams.map(([id, channel_id, server_id = tsId]) => ({ id, server_id, channel_id })) });
+    const channels = async () => (await db.query("SELECT ts_channel_id FROM team WHERE id IN (?) ORDER BY id", [[a, b, out, added]])).map((t) => t.ts_channel_id);
+    // Two teams can exchange their channels.
+    await save([a, 8], [b, 7]).expect(200);
+    expect(await channels()).toEqual([8, 7, 9, null]);
+    // Nothing is saved when one is refused.
+    expect((await save([a, 7], [b, 8], [added, 9]).expect(409)).body.team).toBe("Out");
+    await save([a, 7], [b, 7]).expect(409);
+    await save([a, 7], [added, null]).expect(400);
+    await save([a, 7], [a, 8]).expect(400);
+    await save([a, 7], [999999, 10]).expect(404);
+    await save([a, 7, 999999]).expect(404);
+    await save().expect(400);
+    expect(await channels()).toEqual([8, 7, 9, null]);
+    // The channel of a team out of the season is taken by giving it up in the same request.
+    await save([a, 7], [b, 8], [added, 9], [out, null, null]).expect(200);
+    expect(await channels()).toEqual([7, 8, null, 9]);
+    await request.get("/integrations/teamspeak/seasons/999999").expect(404);
+    await loginAs(0, 0);
+    await save([a, null, null]).expect(403);
+    await request.get(`/integrations/teamspeak/seasons/${seasonId}`).expect(403);
+  });
+
   it('Follows the match with channeladdperm, never channeledit.', async () => {
     tsCommands.length = 0;
     await send({ event: "round_start", round_number: 1 });
@@ -168,6 +211,103 @@ describe('TeamSpeak', () => {
     await request.post(`/integrations/teamspeak/servers/${tsId}/test`).expect(502);
     await request.delete(`/integrations/teamspeak/servers/${tsId}`).expect(200);
     expect((await rowOf("team", teamIds[0])).ts_server_id).toBeNull();
+  });
+});
+
+describe('Challonge keys', () => {
+  const realFetch = globalThis.fetch;
+  const [A, B, C, D] = ["key-aaaa-0001", "key-bbbb-0002", "key-cccc-0003", "key-dddd-0004"];
+  let status, used, challongeFetch, CHALLONGE_V2_BASE, challongeHeaders;
+
+  beforeAll(async () => {
+    ({ challongeFetch, CHALLONGE_V2_BASE, challongeHeaders } = await import('../src/utility/challongeV2.js'));
+    globalThis.fetch = async (url, options) => {
+      const target = new URL(url);
+      if (target.hostname !== "api.challonge.com") return realFetch(url, options);
+      const key = target.searchParams.get("api_key") ?? new Headers(options.headers).get("Authorization");
+      used.push(key);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return new Response(options?.body ?? "{}", { status: status[key] ?? 200 });
+    };
+  });
+  beforeEach(async () => {
+    used = [];
+    status = {};
+    await loginAs(1, 1);
+  });
+  afterAll(async () => {
+    globalThis.fetch = realFetch;
+    await setSettings({ "challonge.apiKey": "", "challonge.apiKeys": "[]" });
+  });
+
+  const setKeys = (first, ...spares) => setSettings({ "challonge.apiKey": first, "challonge.apiKeys": JSON.stringify(spares) });
+  const saved = async () => {
+    const rows = await db.query("SELECT setting_key, setting_value FROM settings WHERE setting_key LIKE 'challonge.apiKey%' ORDER BY setting_key");
+    return [rows[0].setting_value, ...JSON.parse(rows[1].setting_value)];
+  };
+  const call = (options = {}) => challongeFetch(`${CHALLONGE_V2_BASE}/tournaments/x.json`, { headers: challongeHeaders(A), ...options });
+
+  it('Are managed by the super admins, and never given back.', async () => {
+    await setKeys("");
+    const { body } = await request.post('/settings/challonge/keys').send({ keys: [A, B, A] }).expect(200);
+    expect(body.added).toEqual(2);
+    expect(body.keys.map((k) => [k.label, k.active])).toEqual([["…0001", true], ["…0002", false]]);
+    expect(JSON.stringify(body)).not.toContain("aaaa");
+    await request.post('/settings/challonge/keys').send({ keys: [C, "not a key"] }).expect(400);
+    await request.post('/settings/challonge/keys').send({}).expect(400);
+    expect((await request.get('/settings').expect(200)).body["challonge.apiKeys"]).toBeUndefined();
+    await request.delete(`/settings/challonge/keys/${body.keys[0].id}`).expect(200);
+    await request.delete(`/settings/challonge/keys/${body.keys[0].id}`).expect(404);
+    expect(await saved()).toEqual([B]);
+    await loginAs(1, 0);
+    await request.get('/settings/challonge/keys').expect(403);
+    await request.post('/settings/challonge/keys').send({ keys: [A] }).expect(403);
+    await request.delete(`/settings/challonge/keys/${body.keys[1].id}`).expect(403);
+  });
+
+  it('Sends the request again with the next key, and deletes the used up one.', async () => {
+    await setKeys(A, B, C);
+    status = { [A]: 429 };
+    const response = await call({ method: "PUT", body: "score" });
+    expect([response.status, await response.text()]).toEqual([200, "score"]);
+    expect(used).toEqual([A, B]);
+    expect(await saved()).toEqual([B, C]);
+    // The headers of the caller still have the old key.
+    await call();
+    await challongeFetch("https://api.challonge.com/v1/tournaments/x/matches.json?api_key=" + A);
+    expect(used).toEqual([A, B, B, B]);
+    expect((await request.get('/settings/challonge/keys').expect(200)).body.request_count).toEqual(2);
+  });
+
+  it('Deletes a key once when several requests reach its limit.', async () => {
+    await setKeys(A, B, C, D);
+    status = { [A]: 429, [B]: 429 };
+    const responses = await Promise.all([call(), call(), call(), call()]);
+    expect(responses.map((r) => r.status)).toEqual([200, 200, 200, 200]);
+    expect(await saved()).toEqual([C, D]);
+  });
+
+  it('Keeps the keys when none can do the request.', async () => {
+    await setKeys(A, B);
+    status = { [A]: 429, [B]: 429 };
+    expect((await call()).status).toEqual(429);
+    expect(await saved()).toEqual([A, B]);
+    await setKeys(A);
+    expect((await call()).status).toEqual(429);
+    expect(await saved()).toEqual([A]);
+    // Another error does not use the spare keys.
+    await setKeys(A, B);
+    status = { [A]: 404 };
+    used = [];
+    expect((await call()).status).toEqual(404);
+    expect(used).toEqual([A]);
+  });
+
+  it('Passes over a spare key without access to the tournament.', async () => {
+    await setKeys(A, B, C);
+    status = { [A]: 429, [B]: 403 };
+    expect((await call()).status).toEqual(200);
+    expect(await saved()).toEqual([C, B]);
   });
 });
 
