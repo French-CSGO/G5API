@@ -39,7 +39,7 @@ const DEFAULTS: Record<string, string> = {
   "dathost.enabled": "false",
   "dathost.email": "",
   "dathost.password": "",
-  "dathost.location": "paris",
+  "dathost.location": "strasbourg",
   "dathost.gslt_token": "",
   "dathost.shutdownDelay": "600",
 

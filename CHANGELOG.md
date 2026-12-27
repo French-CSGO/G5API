@@ -9,7 +9,6 @@
 - **Toornament** : map « en cours » dès son lancement, puis score à chaque round
 - **Changement de serveur** : `POST /matches/:id/backup/remote` sans `backup_file` charge le match depuis le début ; un serveur Pterodactyl est démarré avant, et l'ancien est arrêté
 - **Utilisateurs** : création (`POST /users/new`) et suppression (`DELETE /users/:id`) par un super admin ; les saisons, serveurs, équipes et matchs d'un utilisateur supprimé passent au super admin qui le supprime
-
 - **TeamSpeak** : serveurs TeamSpeak réglés par les super admins (`/integrations/teamspeak/servers`), puis un serveur et un salon par équipe (`/integrations/teamspeak/teams/:id`). Le talk power demandé change avec `channeladdperm`, qui ne notifie personne, à la place de `channeledit`, et revient à la normale à la fin ou à l'annulation du match. Les anciens `ts_server` / `ts_channel_id` des équipes sont repris ; **le mot de passe est à saisir dans le panel**
 - **Pterodactyl** : plusieurs panels (`/integrations/pterodactyl/panels`), choisi pour chaque serveur (`pterodactyl_panel_id`). Le panel des paramètres est repris au démarrage, et sa clé est maintenant chiffrée
 - **DatHost** : location d'un serveur pour un match (`POST /integrations/dathost/servers`, admins), avec le dernier MatchZy ; il est supprimé 10 minutes après le match (réglable), ou au bout d'une heure sans match
