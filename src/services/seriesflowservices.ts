@@ -8,6 +8,7 @@ import { Get5_OnMapResult } from "../types/series_flow/Get5_OnMapResult.js";
 import GlobalEmitter from "../utility/emitter.js";
 import { RowDataPacket } from "mysql2";
 import { Response } from "express";
+import { resetPauseState } from "./matchpause.js";
 import Utils from "../utility/utils.js";
 import update_challonge_match from "../services/challonge.js";
 import { stopAfterDelay, isEnabled as pterodactylEnabled, getShutdownDelay } from "./pterodactyl.js";
@@ -197,6 +198,8 @@ class SeriesFlowService {
       updateStmt = await db.buildUpdateStatement(updateStmt);
       sqlString = "UPDATE `match` SET ? WHERE ID = ?";
       await db.query(sqlString, [updateStmt, event.matchid]);
+      // The next map starts without a pause and with fresh tactical timeouts.
+      await resetPauseState(event.matchid);
 
       if (matchInfo[0].is_pug != null && matchInfo[0].is_pug == 1) {
         await Utils.updatePugStats(

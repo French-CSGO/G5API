@@ -108,7 +108,7 @@ export class QueueService {
 
     // Reserved cvars that map to match columns (not inserted into match_cvar)
     const RESERVED_CVARS = new Set([
-      "skip_veto", "map_pool", "side_type", "wingman",
+      "skip_veto", "veto_first", "map_pool", "side_type", "wingman",
       "players_per_team", "maps_to_win", "min_players_to_ready",
       "min_spectators_to_ready", "spectators", "map_sides",
     ]);
@@ -173,7 +173,7 @@ export class QueueService {
       max_maps: maxMaps,
       title: `[PUG] ${slug}`,
       skip_veto: skipVeto,
-      veto_first: "team1",
+      veto_first: ["team1", "team2"].includes(seasonCvars["veto_first"]) ? seasonCvars["veto_first"] : "random",
       veto_mappool: mapPool.join(" "),
       side_type: sideType,
       wingman,
