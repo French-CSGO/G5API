@@ -85,7 +85,9 @@ const isWebhook = (target: string): boolean => target.startsWith(WEBHOOK_PREFIX)
 const NO_MENTIONS = { allowed_mentions: { parse: [] } };
 
 async function callWebhook(url: string, method: "POST" | "PATCH", body: object): Promise<any> {
-  const response = await fetch(url, {
+  if (!isWebhook(url)) throw new Error("Not a Discord webhook.");
+  // The address is always the one of Discord, whatever was saved.
+  const response = await fetch(`https://discord.com/api/webhooks/${url.slice(WEBHOOK_PREFIX.length)}`, {
     method,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),

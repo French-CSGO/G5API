@@ -79,7 +79,6 @@ beforeAll(async () => {
 
 describe("Toornament scores", () => {
   let matchId;
-  const player = { steamid: MOCK_STEAM_ID, name: "P", stats: {} };
   const round = (round_number, score1, score2) => send(matchId, {
     event: "round_end", round_number, reason: 8, winner: { team: "team1", side: "3" },
     team1: { id: teamIds[0], score: score1, score_ct: score1, score_t: 0, starting_side: "CT", players: [] },
