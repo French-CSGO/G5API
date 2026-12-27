@@ -5,4 +5,10 @@ export interface Get5_OnMatchPausedUnpaused {
   team: string
   pause_type: string
   side: string
+  /** Not in Get5: tactical timeouts used by each team. */
+  tactical_timeouts?: {
+    team1: { used: number, max: number }
+    team2: { used: number, max: number }
+    overtime: boolean
+  }
 }

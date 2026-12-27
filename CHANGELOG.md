@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Features
+- **Pauses** : `GET /matches/live/pauses` donne l'état de pause des matchs en cours (type, équipe, début) et les temps morts tactiques utilisés par chaque équipe (événement `tactical_timeouts` de MatchZy 0.9.4)
+- **Veto** : `veto_first` choisit qui décide de l'ordre du veto en jeu : `team1`, `team2` ou `random` (pierre-feuille-ciseaux, par défaut comme avant) ; envoyé à MatchZy 0.9.4 dans `veto_choice`. Une autre valeur est refusée (`400`)
+
 ### Security
 - **Utilisateurs** : seul un super admin peut donner ou retirer les rôles (`admin`, `super_admin`, `cast`) ; un admin ne peut plus modifier un super admin ; une requête mêlant l'`id` d'un compte et le `steam_id` d'un autre est refusée
 - **Clés API** : une clé quelconque n'est plus acceptée pour un match inexistant ; comparaison en temps constant

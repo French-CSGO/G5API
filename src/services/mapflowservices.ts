@@ -21,6 +21,8 @@ import { Get5_OnGoingLive } from "../types/map_flow/Get5_OnGoingLive.js";
 import { Response } from "express";
 import { RowDataPacket } from "mysql2";
 import { Get5_OnMatchPausedUnpaused } from "../types/map_flow/Get5_OnMatchPausedUnpaused.js";
+import { Get5_OnTacticalTimeouts } from "../types/map_flow/Get5_OnTacticalTimeouts.js";
+import { clearPause, recordPauseEvent, recordTacticalTimeouts } from "./matchpause.js";
 import { Get5_OnPlayerDeath } from "../types/map_flow/Get5_OnPlayerDeath.js";
 import { Get5_OnBombEvent } from "../types/map_flow/Get5_OnBombEvent.js";
 import { Get5_OnRoundEnd } from "../types/map_flow/Get5_OnRoundEnd.js";
@@ -195,6 +197,9 @@ class MapFlowService {
         await db.query(sqlString, insUpdStatement);
         GlobalEmitter.emit("mapStatUpdate");
       }
+
+      // A pause left over from before (e.g. a map change while paused) is over.
+      await clearPause(event.matchid);
 
       // TS: freeze time starting → FREEZE power
       await MapFlowService.setTsMatchTeams(String(event.matchid), TS_POWER.FREEZE);
@@ -662,41 +667,18 @@ class MapFlowService {
   ) {
     let sqlString: string;
     let matchInfo: RowDataPacket[];
-    let pauseInfo: RowDataPacket[];
-    let insUpdStatement: object;
     let teamPaused: string;
 
     sqlString = "SELECT team1_id, team2_id, team1_string, team2_string FROM `match` WHERE id = ?";
     matchInfo = await db.query(sqlString, [event.matchid]);
 
-    sqlString = "SELECT * FROM match_pause WHERE match_id = ?";
-    pauseInfo = await db.query(sqlString, [event.matchid]);
-
     if (event.team == "team1") teamPaused = matchInfo[0].team1_string;
     else if (event.team == "team2") teamPaused = matchInfo[0].team2_string;
     else teamPaused = "Admin";
 
-    if (pauseInfo.length) {
-      sqlString = "UPDATE match_pause SET ? WHERE match_id = ?";
-      insUpdStatement = {
-        pause_type: event.pause_type,
-        team_paused: teamPaused,
-        side: event.side,
-        paused: event.event == "game_paused" ? true : false
-      };
-      insUpdStatement = await db.buildUpdateStatement(insUpdStatement);
-      await db.query(sqlString, [insUpdStatement, event.matchid]);
-    } else {
-      sqlString = "INSERT INTO match_pause SET ?";
-      insUpdStatement = {
-        match_id: event.matchid,
-        pause_type: event.pause_type,
-        team_paused: teamPaused,
-        side: event.side,
-        paused: event.event == "game_paused" ? true : false
-      };
-      insUpdStatement = await db.buildUpdateStatement(insUpdStatement);
-      await db.query(sqlString, insUpdStatement);
+    if (!(await recordPauseEvent(event))) {
+      GlobalEmitter.emit("matchUpdate");
+      return res.status(200).send({ message: "Success" });
     }
 
     // ── TeamSpeak talk power management ───────────────────────────────────
@@ -769,6 +751,27 @@ class MapFlowService {
 
     GlobalEmitter.emit("matchUpdate");
     return res.status(200).send({ message: "Success" });
+  }
+
+  /**
+   * Records the tactical timeouts used by each team (MatchZy, not in Get5) and emits matchUpdate.
+   * @param {Get5_OnTacticalTimeouts} event The tactical_timeouts event provided from the game server.
+   * @param {Response} res The express response object to send status responses to the game server.
+   */
+  static async OnTacticalTimeouts(
+    event: Get5_OnTacticalTimeouts,
+    res: Response
+  ): Promise<Response> {
+    try {
+      if (!(await recordTacticalTimeouts(event.matchid, event.tactical_timeouts))) {
+        return res.status(400).send({ message: "Invalid tactical_timeouts." });
+      }
+      GlobalEmitter.emit("matchUpdate");
+      return res.status(200).send({ message: "Success" });
+    } catch (error: unknown) {
+      console.error(error);
+      return res.status(500).send({ message: (error as Error).message });
+    }
   }
 }
 

@@ -29,8 +29,29 @@ import { AccessMessage } from "../../types/mapstats/AccessMessage.js";
 import { startAndWait, isEnabled as pterodactylEnabled } from "../../services/pterodactyl.js";
 import { createVetoSession } from "../../services/prevetoservice.js";
 import ConnectedPlayersService from "../../services/connectedplayers.js";
+import { getPauseStates } from "../../services/matchpause.js";
 import { claimServer, releaseServer, SERVER_IN_USE } from "../../services/serverreservation.js";
 
+
+// Who chooses which team starts the in-game veto: team1, team2, or "random" for a
+// rock-paper-scissors game between the two captains (veto_choice "rps" in MatchZy).
+const VETO_FIRST_VALUES: string[] = ["team1", "team2", "random"];
+
+/** Returns the veto_first to store, null when not given, or throws for an unknown value. */
+function normalizeVetoFirst(value: unknown): string | null {
+  if (value == null || value === "") return null;
+  const normalized: string = String(value).trim().toLowerCase();
+  if (normalized === "rps") return "random";
+  if (!VETO_FIRST_VALUES.includes(normalized)) {
+    throw new Error(`Invalid veto_first value. Expected one of: ${VETO_FIRST_VALUES.join(", ")}.`);
+  }
+  return normalized;
+}
+
+/** veto_choice of the MatchZy match config for a stored veto_first. */
+function vetoChoiceOf(vetoFirst: string | null | undefined): string {
+  return vetoFirst === "team1" || vetoFirst === "team2" ? vetoFirst : "rps";
+}
 
 /**
  * @swagger
@@ -83,7 +104,7 @@ import { claimServer, releaseServer, SERVER_IN_USE } from "../../services/server
  *           description: Boolean value representing whether to skip the veto or not.
  *         veto_first:
  *           type: string
- *           description: The string value team1 or team2 on who gets to veto first.
+ *           description: Who chooses which team starts the in-game veto, team1, team2 or random (default, the winner of a rock-paper-scissors game between the captains).
  *         veto_mappool:
  *           type: string
  *           description: The map pool given by the system. Space separated.
@@ -148,7 +169,7 @@ import { claimServer, releaseServer, SERVER_IN_USE } from "../../services/server
  *              description: Idenitifer for how sides are determined.
  *           veto_first:
  *              type: string
- *              description: Whether team1 or team2 gets the first veto.
+ *              description: Who chooses which team starts the in-game veto, team1, team2 or random (rock-paper-scissors).
  *           skip_veto:
  *              type: integer
  *              description: Integer representing a boolean if to skip vetoes or not.
@@ -459,6 +480,34 @@ router.get("/mymatches", Utils.ensureAuthenticated, async (req, res, next) => {
     } else {
       res.json({ matches });
     }
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ message: (err as Error).toString() });
+  }
+});
+
+/**
+ * @swagger
+ *
+ * /matches/live/pauses:
+ *   get:
+ *     description: >
+ *       Pause state of the live matches: whether they are paused (tactical, technical, admin or
+ *       backup), by which team and since when, and the tactical timeouts each team has used on
+ *       the current map. Matches without any pause information are left out.
+ *     produces:
+ *       - application/json
+ *     tags:
+ *       - matches
+ *     responses:
+ *       200:
+ *         description: "{ pauses: [{ match_id, paused, type, team, team_name, since, tactical: { team1: { used, max }, team2: { used, max }, overtime } }] }"
+ *       500:
+ *         $ref: '#/components/responses/Error'
+ */
+router.get("/live/pauses", async (req, res) => {
+  try {
+    res.json({ pauses: await getPauseStates() });
   } catch (err) {
     console.error(err);
     res.status(500).json({ message: (err as Error).toString() });
@@ -1265,7 +1314,8 @@ router.get("/:match_id/config", async (req, res, next) => {
       matchid: matchID,
       match_title: matchInfo[0].title,
       side_type: matchInfo[0].side_type,
-      veto_first: matchInfo[0].veto_first,
+      // Neutral for MatchZy before 0.9.4, which plays rock-paper-scissors and expects the default order.
+      veto_first: "team1",
       skip_veto: matchInfo[0].skip_veto == 0 ? false : true,
       min_players_to_ready:
         matchInfo[0].min_player_ready !== null
@@ -1323,6 +1373,8 @@ router.get("/:match_id/config", async (req, res, next) => {
       wingman: matchInfo[0]?.wingman == 1 ? true : false,
     };
     matchJSON.num_maps = parseInt(matchInfo[0].max_maps);
+    // MatchZy 0.9.4+: the team that chooses, with .vetostart / .vetoswap, who starts the veto.
+    if (!matchJSON.skip_veto) matchJSON.veto_choice = vetoChoiceOf(matchInfo[0].veto_first);
     if (matchJSON.skip_veto && matchInfo[0].map_sides)
       matchJSON.map_sides = matchInfo[0].map_sides.split(",");
     sql = "SELECT * FROM team WHERE id = ?";
@@ -1391,6 +1443,13 @@ router.post("/", Utils.ensureAuthenticated, async (req, res, next) => {
   let claimedServerId: number | null = null;
   let createdMatchId: number | null = null;
   try {
+    let vetoFirst: string;
+    try {
+      vetoFirst = normalizeVetoFirst(req.body[0].veto_first) ?? "random";
+    } catch (err) {
+      res.status(400).json({ message: (err as Error).message });
+      return;
+    }
     // Check if server available, if we are given a server.
     let serverSql: string =
       "SELECT in_use, user_id, public_server FROM game_server WHERE id = ?";
@@ -1436,7 +1495,7 @@ router.post("/", Utils.ensureAuthenticated, async (req, res, next) => {
       title: req.body[0].title,
       skip_veto: skipVeto,
       pending_veto: vetoBeforeMatch,
-      veto_first: req.body[0].veto_first,
+      veto_first: vetoFirst,
       veto_mappool: req.body[0].veto_mappool,
       side_type:
         req.body[0].side_type == null ? "standard" : req.body[0].side_type,
@@ -1689,6 +1748,13 @@ router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
     ]);
   };
   try {
+    let vetoFirst: string | null;
+    try {
+      vetoFirst = normalizeVetoFirst(req.body[0].veto_first);
+    } catch (err) {
+      res.status(400).json({ message: (err as Error).message });
+      return;
+    }
     let diffServer: boolean = false;
     let newServer: GameServer | null = null;
     let vetoList: any = null;
@@ -1801,7 +1867,7 @@ router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
         private_match: req.body[0].private_match,
         max_maps: maxMaps,
         skip_veto: vetoMapPool == null ? null : 1,
-        veto_first: req.body[0].veto_first,
+        veto_first: vetoFirst ?? undefined,
         veto_mappool:
           vetoMapPool == null ? req.body[0].veto_mappool : vetoMapPool,
         side_type: req.body[0].side_type,
