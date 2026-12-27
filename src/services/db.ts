@@ -27,6 +27,24 @@ class Database {
     }
   }
 
+  /** Runs several queries in a transaction, undone if the callback throws. */
+  async transaction<T>(
+    run: (query: (sql: string, args?: object) => Promise<RowDataPacket[]>) => Promise<T>
+  ): Promise<T> {
+    const connection = await connPool.getConnection();
+    try {
+      await connection.beginTransaction();
+      const result: T = await run(async (sql, args) => (await connection.query<RowDataPacket[]>(sql, args))[0]);
+      await connection.commit();
+      return result;
+    } catch (error) {
+      await connection.rollback();
+      throw error;
+    } finally {
+      connection.release();
+    }
+  }
+
   async buildUpdateStatement(objValues: IStringIndex): Promise<IStringIndex> {
     for (let key in objValues) {
       if (objValues[key] == null || objValues[key] == undefined) delete objValues[key];

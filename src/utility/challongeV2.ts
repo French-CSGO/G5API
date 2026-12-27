@@ -128,6 +128,7 @@ export function buildMatchPutBody(
   winner: string | null
 ): object {
   const team1Wins = winner === "team1";
+  const isDraw = winner === "draw";
 
   // Drop trailing 0-0 sets (unplayed maps that get5 may have created in map_stats)
   let t1 = [...team1Scores];
@@ -141,12 +142,12 @@ export function buildMatchPutBody(
     {
       participant_id: String(team1ChallongeId),
       score_set: t1.join(","),
-      ...(winner !== null && { rank: team1Wins ? 1 : 2, advancing: team1Wins })
+      ...(winner !== null && { rank: team1Wins || isDraw ? 1 : 2, advancing: team1Wins })
     },
     {
       participant_id: String(team2ChallongeId),
       score_set: t2.join(","),
-      ...(winner !== null && { rank: team1Wins ? 2 : 1, advancing: !team1Wins })
+      ...(winner !== null && { rank: team1Wins ? 2 : 1, advancing: !team1Wins && !isDraw })
     }
   ];
   return {
@@ -154,7 +155,7 @@ export function buildMatchPutBody(
       type: "Match",
       attributes: {
         match: matchArr,
-        tie: false
+        tie: isDraw
       }
     }
   };

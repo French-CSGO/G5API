@@ -945,7 +945,7 @@ router.get("/:season_id/toornament/matches", Utils.ensureAuthenticated, async (r
 
     // Find existing G5 matches for this season by toornament_id (precise) or team pair (fallback)
     const g5Matches: RowDataPacket[] = await db.query(
-      "SELECT id, team1_id, team2_id, toornament_id FROM `match` WHERE season_id = ?",
+      "SELECT id, team1_id, team2_id, toornament_id FROM `match` WHERE season_id = ? AND toornament_unlinked = 0",
       [seasonId]
     );
     const g5ByToornamentId = new Map<string, number>();
@@ -953,6 +953,8 @@ router.get("/:season_id/toornament/matches", Utils.ensureAuthenticated, async (r
     for (const m of g5Matches) {
       if (m.toornament_id) {
         g5ByToornamentId.set(String(m.toornament_id), m.id);
+        // Two teams can meet several times: this match is only for its own Toornament match.
+        continue;
       }
       const key1 = `${m.team1_id}:${m.team2_id}`;
       const key2 = `${m.team2_id}:${m.team1_id}`;

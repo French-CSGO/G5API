@@ -34,6 +34,7 @@ export interface MatchData {
     team1_series_score?: number,
     team2_series_score?: number,
     toornament_id?: string | null,
+    toornament_unlinked?: number,
     challonge_id?: number | null,
     challonge_slug?: string | null,
 }

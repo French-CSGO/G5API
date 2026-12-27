@@ -13,7 +13,7 @@ import {
 
 import { getSetting } from "./settings.js";
 
-import update_toornament_match from "./toornament.js";
+import update_toornament_match, { getSeriesOutcome, SeriesOutcome } from "./toornament.js";
 
 /** Database module.
  * @const
@@ -55,7 +55,8 @@ async function update_challonge_match(
 
   // Toornament : déléguer
   if (seasonInfo[0].challonge_url?.startsWith("t:")) {
-    update_toornament_match(seasonInfo[0].challonge_url.slice(2), match_id, team1_id, team2_id, num_maps, winner);
+    // Not awaited: Toornament must not delay the answer to the game server. It never throws.
+    update_toornament_match(seasonInfo[0].challonge_url.slice(2), match_id, winner);
     return;
   }
 
@@ -64,6 +65,8 @@ async function update_challonge_match(
   if (!decryptedKey) return;
 
   const headers = challongeHeaders(decryptedKey);
+  // A match stopped before its end has no result.
+  const outcome: SeriesOutcome = await getSeriesOutcome(match_id, num_maps, winner);
 
   // Toutes les données DB nécessaires lues en parallèle
   const [matchRow, tournamentsRow, team1Row, team2Row, mapStatsRows] = await Promise.all([
@@ -97,7 +100,7 @@ async function update_challonge_match(
         {
           method: "PUT",
           headers,
-          body: JSON.stringify(buildMatchPutBody(t1cid, t2cid, team1Scores, team2Scores, winner))
+          body: JSON.stringify(buildMatchPutBody(t1cid, t2cid, team1Scores, team2Scores, outcome))
         }
       );
       if (resp.ok) { updatedSlug = slug; break; }
@@ -122,7 +125,7 @@ async function update_challonge_match(
         {
           method: "PUT",
           headers,
-          body: JSON.stringify(buildMatchPutBody(t1cid, t2cid, team1Scores, team2Scores, winner))
+          body: JSON.stringify(buildMatchPutBody(t1cid, t2cid, team1Scores, team2Scores, outcome))
         }
       );
       updatedSlug = slug;
@@ -130,7 +133,7 @@ async function update_challonge_match(
     }
   }
 
-  if (!updatedSlug || winner === null) return;
+  if (!updatedSlug || outcome === null) return;
 
   // Vérification de finalisation uniquement à la fin de la série (winner != null)
   // Vérifier tous les brackets en parallèle
@@ -180,7 +183,11 @@ export async function mark_challonge_match_underway(
     [season_id]
   );
   if (!seasonInfo.length) { console.log("[Challonge] mark_underway: season not found"); return; }
-  if (seasonInfo[0].challonge_url?.startsWith("t:")) { console.log("[Challonge] mark_underway: toornament season, skip"); return; }
+  if (seasonInfo[0].challonge_url?.startsWith("t:")) {
+    // Toornament: the first map is running, 0-0.
+    update_toornament_match(seasonInfo[0].challonge_url.slice(2), match_id);
+    return;
+  }
 
   const decryptedKey = getSetting("challonge.apiKey");
   if (!decryptedKey) { console.log("[Challonge] mark_underway: no API key"); return; }

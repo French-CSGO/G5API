@@ -12,14 +12,21 @@ import MockStrategy from "./mockstrategy.js";
 import {db} from "../services/db.js";
 import { generate } from "randomstring";
 import Utils from "./utils.js";
-import User from "steamapi/dist/src/structures/User.js";
 
 passport.serializeUser((user, done) => {
   done(null, user);
 });
 
-passport.deserializeUser((obj: User, done) => {
-  done(null, obj as any);
+// The roles are read again at every request: a deleted user is logged out, and a role that was removed no longer applies.
+passport.deserializeUser(async (obj: any, done) => {
+  try {
+    const rows = await db.query("SELECT admin, super_admin, cast FROM user WHERE id = ?", [obj?.id ?? null]);
+    if (!rows.length) return done(null, false);
+    const { admin, super_admin, cast } = rows[0];
+    done(null, { ...obj, admin, super_admin, cast: cast || 0 });
+  } catch (err) {
+    done(err);
+  }
 });
 
 function strategyForEnvironment(apiURL?: string, returnURL?: string) {

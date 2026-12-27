@@ -111,7 +111,7 @@ class SeriesFlowService {
           matchInfo[0].team1_id,
           matchInfo[0].team2_id,
           matchInfo[0].max_maps,
-          event.winner.team
+          event.winner?.team ?? "none"
         );
       }
       // Discord server event — fin du match
