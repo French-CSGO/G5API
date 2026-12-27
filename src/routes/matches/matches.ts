@@ -29,6 +29,7 @@ import { AccessMessage } from "../../types/mapstats/AccessMessage.js";
 import { startAndWait, isEnabled as pterodactylEnabled } from "../../services/pterodactyl.js";
 import { createVetoSession } from "../../services/prevetoservice.js";
 import ConnectedPlayersService from "../../services/connectedplayers.js";
+import { claimServer, releaseServer, SERVER_IN_USE } from "../../services/serverreservation.js";
 
 
 /**
@@ -1253,7 +1254,7 @@ router.get("/:match_id/config", async (req, res, next) => {
           .status(401)
           .json({ message: "Unauthorized to access match config." });
         return;
-      } else if (matchInfo[0].api_key.localeCompare(apiKey)) {
+      } else if (!Utils.secretsMatch(apiKey, matchInfo[0].api_key)) {
         res
           .status(401)
           .json({ message: "Unauthorized to access match config." });
@@ -1386,16 +1387,20 @@ router.get("/:match_id/config", async (req, res, next) => {
  *         $ref: '#/components/responses/Error'
  */
 router.post("/", Utils.ensureAuthenticated, async (req, res, next) => {
+  // Server reserved for this match, given back if the creation fails afterwards.
+  let claimedServerId: number | null = null;
+  let createdMatchId: number | null = null;
   try {
     // Check if server available, if we are given a server.
     let serverSql: string =
       "SELECT in_use, user_id, public_server FROM game_server WHERE id = ?";
     if (req.body[0].server_id != null) {
       const serverInUse: RowDataPacket[] = await db.query(serverSql, [req.body[0].server_id]);
-      if (serverInUse[0].in_use) {
-        res.status(401).json({
-          message: "Server is already in use, please select a different server."
-        });
+      if (!serverInUse[0]) {
+        res.status(404).json({ message: "Server not found." });
+        return;
+      } else if (serverInUse[0].in_use) {
+        res.status(409).json(SERVER_IN_USE);
         return;
       } else if (
         serverInUse[0].user_id != req.user?.id &&
@@ -1461,7 +1466,17 @@ router.post("/", Utils.ensureAuthenticated, async (req, res, next) => {
     let cvarSql: string =
       "INSERT match_cvar (match_id, cvar_name, cvar_value) VALUES (?,?,?)";
     insertSet = await db.buildUpdateStatement(insertSet) as MatchData;
+    // Reserve the server right before creating the match: another admin may have
+    // taken it since it was checked, or since the list of servers was loaded.
+    if (req.body[0].server_id != null && !req.body[0].ignore_server) {
+      if (!(await claimServer(req.body[0].server_id))) {
+        res.status(409).json(SERVER_IN_USE);
+        return;
+      }
+      claimedServerId = req.body[0].server_id;
+    }
     insertMatch = await db.query(sql, [insertSet]);
+    createdMatchId = insertMatch.insertId;
     if (req.body[0].spectator_auths) {
       sql =
         "INSERT match_spectator (match_id, auth, spectator_name) VALUES (?,?,?)";
@@ -1490,13 +1505,8 @@ router.post("/", Utils.ensureAuthenticated, async (req, res, next) => {
       }
     }
     if (vetoBeforeMatch) {
-      // Reserve the server immediately, but don't push the match config to it
+      // The server is already reserved, but don't push the match config to it
       // (or announce the match) until the pre-match web veto is finished.
-      if (!req.body[0].ignore_server && req.body[0].server_id != null) {
-        await db.query("UPDATE game_server SET in_use = 1 WHERE id = ?", [
-          req.body[0].server_id
-        ]);
-      }
       const mapPool: string[] = (req.body[0].veto_mappool ?? "")
         .replace(/[,]+/g, "")
         .split(" ")
@@ -1513,6 +1523,7 @@ router.post("/", Utils.ensureAuthenticated, async (req, res, next) => {
         timerEnabled,
         timerSeconds
       );
+      claimedServerId = null;
       res.json({
         message: "Match inserted successfully! Waiting on the pre-match veto.",
         id: insertMatch.insertId,
@@ -1527,9 +1538,6 @@ router.post("/", Utils.ensureAuthenticated, async (req, res, next) => {
       return;
     }
     if (!req.body[0].ignore_server) {
-      if (req.body[0].server_id != null) {
-        await db.query("UPDATE game_server SET in_use = 1 WHERE id = ?", [req.body[0].server_id]);
-      }
       let ourServerSql: string =
         "SELECT rcon_password, ip_string, port, pterodactyl_id FROM game_server WHERE id=?";
       const serveInfo: RowDataPacket[] = await db.query(ourServerSql, [req.body[0].server_id]);
@@ -1553,9 +1561,6 @@ router.post("/", Utils.ensureAuthenticated, async (req, res, next) => {
         (await newServer.isServerAlive()) &&
         (await newServer.isGet5Available())
       ) {
-        sql = "UPDATE game_server SET in_use = 1 WHERE id = ?";
-        await db.query(sql, [req.body[0].server_id]);
-
         sql = "UPDATE `match` SET plugin_version = ? WHERE id = ?";
         let get5Version: string = await newServer.getGet5Version();
         await db.query(sql, [get5Version, insertMatch.insertId]);
@@ -1576,12 +1581,13 @@ router.post("/", Utils.ensureAuthenticated, async (req, res, next) => {
           sql = "DELETE FROM `match` WHERE id = ?";
           await db.query(sql, [insertMatch.insertId]);
 
-          sql = "UPDATE game_server SET in_use = 0 WHERE id = ?";
-          await db.query(sql, [req.body[0].server_id]);
+          // The server is given back below, with any other failure.
           throw "Please check server logs, as something was not set properly. You may cancel the match and server status is not updated.";
         }
       }
     }
+    // The match now holds the server, until it ends or is cancelled.
+    claimedServerId = null;
     announceNewMatch(insertMatch.insertId);
     updateScoreboard();
     GlobalEmitter.emit("matchUpdate");
@@ -1620,6 +1626,13 @@ router.post("/", Utils.ensureAuthenticated, async (req, res, next) => {
     });
   } catch (err) {
     console.error(err);
+    // Give the server back, unless the match was created: it then holds the server until it is cancelled.
+    if (claimedServerId != null) {
+      const createdMatch: RowDataPacket[] = createdMatchId == null
+        ? []
+        : await db.query("SELECT id FROM `match` WHERE id = ?", [createdMatchId]).catch(() => []);
+      if (!createdMatch.length) await releaseServer(claimedServerId);
+    }
     res.status(500).json({ message: (err as Error).toString() });
   }
 });
@@ -1662,8 +1675,22 @@ router.post("/", Utils.ensureAuthenticated, async (req, res, next) => {
  *         $ref: '#/components/responses/Error'
  */
 router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
+  // New server reserved for this match. If the move does not happen, it is given
+  // back and the match is put back on the server it was on.
+  let claimedServerId: number | null = null;
+  let previousServerId: number | null = null;
+  const undoServerMove = async (): Promise<void> => {
+    if (claimedServerId == null) return;
+    await releaseServer(claimedServerId);
+    claimedServerId = null;
+    await db.query("UPDATE `match` SET server_id = ? WHERE id = ?", [
+      previousServerId,
+      req.body[0].match_id
+    ]);
+  };
   try {
     let diffServer: boolean = false;
+    let newServer: GameServer | null = null;
     let vetoList: any = null;
     let ourServerSql: string =
       "SELECT ip_string, port, rcon_password FROM game_server WHERE id=?";
@@ -1686,6 +1713,10 @@ router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
         const returnedServer: RowDataPacket[] = await db.query(serverCheckSql, [
           req.body[0].server_id
         ]);
+        if (!returnedServer[0]) {
+          res.status(404).json({ message: "Server not found." });
+          return;
+        }
         if (
           returnedServer[0].user_id != req.user?.id &&
           (req.user && !Utils.superAdminCheck(req.user)) &&
@@ -1695,11 +1726,42 @@ router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
           return;
         }
         if (req.body[0].server_id != matchRow[0].server_id) diffServer = true;
-        if (returnedServer[0].in_use) {
-          res.status(401).json({
-          message: "Server is already in use, please select a different server."
-        });
-        return;
+        // Keeping the match on its own server (which it holds) is not a conflict.
+        if (diffServer && returnedServer[0].in_use) {
+          res.status(409).json(SERVER_IN_USE);
+          return;
+        }
+        const matchEnds: boolean =
+          req.body[0].forfeit == 1 ||
+          req.body[0].cancelled == 1 ||
+          req.body[0].end_time != null;
+        if (diffServer && !req.body[0].ignore_server && !matchEnds) {
+          if (!(await claimServer(req.body[0].server_id))) {
+            res.status(409).json(SERVER_IN_USE);
+            return;
+          }
+          claimedServerId = req.body[0].server_id;
+          previousServerId = matchRow[0].server_id;
+          // Check the new server before anything changes on the current one.
+          const newServerInfo: RowDataPacket[] = await db.query(ourServerSql, [
+            req.body[0].server_id
+          ]);
+          newServer = new GameServer(
+            newServerInfo[0].ip_string,
+            newServerInfo[0].port,
+            newServerInfo[0].rcon_password
+          );
+          const isReady: boolean =
+            (await newServer.isServerAlive()) &&
+            (await newServer.isGet5Available().catch(() => false));
+          if (!isReady) {
+            await undoServerMove();
+            res.status(412).json({
+              message:
+                "The new server does not answer, or already has a match loaded. The match stays on its current server."
+            });
+            return;
+          }
         }
       }
 
@@ -1759,6 +1821,7 @@ router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
       // Remove any values that may not be updated.
       updateStmt = await db.buildUpdateStatement(updateStmt) as MatchData;
       if (!Object.keys(updateStmt)) {
+        await undoServerMove();
         res.status(412).json({ message: "No update data has been provided." });
         return;
       }
@@ -1792,10 +1855,9 @@ router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
         req.body[0].cancelled == 1 ||
         req.body[0].end_time != null
       ) {
+        // The match is over whatever the game server answers, so always give the server back.
+        if (matchRow[0].server_id != null) await releaseServer(matchRow[0].server_id);
         if (serverConn != null && await serverConn.endGet5Match()) {
-          sql = "UPDATE game_server SET in_use=0 WHERE id=?";
-          await db.query(sql, [matchRow[0].server_id]);
-
           sql = "UPDATE `match` SET plugin_version = ? WHERE id = ?";
           let get5Version: string = await serverConn.getGet5Version();
           await db.query(sql, [get5Version, matchRow[0].id]);
@@ -1809,33 +1871,24 @@ router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
         }
       } else {
         if (!req.body[0].ignore_server) {
-          if (diffServer) {
-            if (serverConn != null && await serverConn.endGet5Match()) {
-              sql = "UPDATE game_server SET in_use=0 WHERE id=?";
-              await db.query(sql, [matchRow[0].server_id]);
-            }
-            const newServeInfo = await db.query(ourServerSql, [
-              req.body[0].server_id
-            ]);
-            const newServer = new GameServer(
-              newServeInfo[0].ip_string,
-              newServeInfo[0].port,
-              newServeInfo[0].rcon_password
-            );
-            if (
-              await newServer.prepareGet5Match(
+          if (diffServer && newServer != null) {
+            // The match belongs to the new server from here on: the old one is given back
+            // whatever it answers.
+            if (serverConn != null) await serverConn.endMatchForServerMove();
+            if (previousServerId != null) await releaseServer(previousServerId);
+            claimedServerId = null;
+            const isLoaded: boolean = await newServer
+              .prepareGet5Match(
                 config.get("server.apiURL") +
                   "/matches/" +
                   matchRow[0].id +
                   "/config",
                 matchRow[0].api_key
               )
-            ) {
-              sql = "UPDATE game_server SET in_use=1 WHERE id=?";
-              await db.query(sql, [req.body[0].server_id]);
-              message =
-                "Match updated successfully! Please move over the last backup from the old server to the new one!";
-            }
+              .catch(() => false);
+            message = isLoaded
+              ? "Match updated successfully! Please move over the last backup from the old server to the new one!"
+              : "The match was moved, but the new server refused to load it. Please restart the match or restore a backup.";
           }
         }
       }
@@ -1854,6 +1907,7 @@ router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
       return;
     }
   } catch (err) {
+    await undoServerMove().catch((undoErr) => console.error(undoErr));
     res.status(500).json({ message: (err as Error).toString() });
     console.error(err);
   }

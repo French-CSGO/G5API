@@ -227,7 +227,9 @@ app.get(
     next();
   },
   (req, res, next) => {
-    passport.authenticate("steam-dynamic", { failureRedirect: "/" })(req, res, next);
+    // Tests log in through the mock strategy registered at startup, without going through /auth/steam first.
+    const strategyName: string = process.env.NODE_ENV === "test" ? "steam" : "steam-dynamic";
+    passport.authenticate(strategyName, { failureRedirect: "/" })(req, res, next);
   },
   (req, res) => {
     if (process.env.NODE_ENV == "test") {

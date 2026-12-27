@@ -9,7 +9,7 @@ import pkg from 'aes-js';
 const { utils, ModeOfOperation } = pkg;
 
 /** Crypto for assigning random  */
-import { randomBytes } from "crypto";
+import { randomBytes, createHash, timingSafeEqual } from "crypto";
 
 /** Config to get database key.
  * @const
@@ -568,13 +568,26 @@ class Utils {
       "SELECT api_key, cancelled, end_time FROM `match` WHERE id = ?",
       [matchId]
     );
-    if (providedKey.localeCompare(matchInformation[0]?.api_key) !== 0) return 1;
-    else if (
-      matchInformation[0]?.cancelled === 1 ||
-      matchInformation[0]?.end_time != null
-    )
-      return 2;
+    const match: RowDataPacket | undefined = matchInformation[0];
+    // No match, or no key on record, is a failure: a missing key used to be compared as the string "undefined".
+    if (!match || !Utils.secretsMatch(providedKey, match.api_key)) return 1;
+    else if (match.cancelled === 1 || match.end_time != null) return 2;
     else return 0;
+  }
+
+  /** Compares two secrets without leaking their contents through timing.
+   * @function
+   * @memberof module:utils
+   * @param {unknown} provided - The value supplied by the caller.
+   * @param {unknown} expected - The value on record.
+   * @returns true only if both are the same non-empty string.
+   */
+  static secretsMatch(provided: unknown, expected: unknown): boolean {
+    if (typeof provided !== "string" || typeof expected !== "string" || !expected) return false;
+    // Digests have the same length whatever the input is, as timingSafeEqual requires.
+    const digest = (value: string): Uint8Array =>
+      new Uint8Array(createHash("sha256").update(value, "utf8").digest());
+    return timingSafeEqual(digest(provided), digest(expected));
   }
 
   /**

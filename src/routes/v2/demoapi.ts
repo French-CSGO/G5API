@@ -184,8 +184,9 @@ router.post("/", async (req: Request, res: Response) => {
         }
       });
     // Update map stats object to include the link to the demo.
+    // Same name as the file written on disk, so that the download link works.
     updateStmt = {
-      demoFile: demoFilename.replace(".dem", ".zip")
+      demoFile: path.basename(demoFilename).replace(/[^a-zA-Z0-9._\-]/g, "_").replace(".dem", ".zip")
     };
     updateStmt = await db.buildUpdateStatement(updateStmt);
 

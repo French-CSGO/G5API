@@ -220,6 +220,13 @@ router.post("/", Utils.ensureAuthenticated, async (req, res, next) => {
       let smallImage: string = req.body[0].small_image;
       let mediumImage: string = req.body[0].medium_image;
       let largeImage: string = req.body[0].large_image;
+      if (
+        !Utils.superAdminCheck(req.user) &&
+        (Number(isAdmin ?? 0) !== 0 || Number(isSuperAdmin ?? 0) !== 0)
+      ) {
+        res.status(403).json({ message: "Only super admins can give roles." });
+        return;
+      }
       let challongeApiKey: string | null | undefined =
         req.body[0].challonge_api_key == null
           ? null
@@ -300,6 +307,16 @@ router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
       "SELECT id, name, admin, super_admin, cast, username, password FROM user WHERE id = ? OR steam_id = ?",
       [req.body[0].id, req.body[0].steam_id]
     );
+    if (!userToBeUpdated.length) {
+      res.status(404).json({ message: "User not found." });
+      return;
+    }
+    // The permission checks below are about one user: an ID and a Steam ID of
+    // two different users would check one of them and update the other.
+    if (userToBeUpdated.length > 1) {
+      res.status(400).json({ message: "The ID and the Steam ID are not of the same user." });
+      return;
+    }
     let isAdmin: number =
       req.body[0].admin == null ? userToBeUpdated[0].admin : req.body[0].admin;
     let isSuperAdmin: number =
@@ -327,9 +344,24 @@ router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
     let password: string = req.body[0].password;
     let oldPassword: string = req.body[0].old_password;
     if (apiKey != null) apiKey = Utils.encrypt(apiKey);
-    let steamId: string = req.body[0].steam_id;
     let userId: number = userToBeUpdated[0].id;
     let updateUser: UserObject;
+    const isSelf: boolean = req.user!.id == userId;
+    if (req.user && Utils.adminCheck(req.user) && !Utils.superAdminCheck(req.user)) {
+      const isRoleChanged: boolean =
+        Number(isAdmin ?? 0) !== Number(userToBeUpdated[0].admin ?? 0) ||
+        Number(isSuperAdmin ?? 0) !== Number(userToBeUpdated[0].super_admin ?? 0) ||
+        Number(isCast ?? 0) !== Number(userToBeUpdated[0].cast ?? 0);
+      if (isRoleChanged) {
+        res.status(403).json({ message: "Only super admins can change roles." });
+        return;
+      }
+      // An admin could otherwise set the password of a super admin and log in as them.
+      if (!isSelf && Number(userToBeUpdated[0].super_admin) === 1) {
+        res.status(403).json({ message: "Only super admins can update a super admin." });
+        return;
+      }
+    }
     // Let admins force update passwords in the event of issues.
     if (req.user && Utils.adminCheck(req.user)) {
       updateUser = {
@@ -344,9 +376,9 @@ router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
         password: password ? hashSync(password, 10) : null,
         challonge_api_key: challongeApiKey
       };
-    } else if (req.user && req.user.steam_id == steamId || req.user!.id == userId) {
+    } else if (isSelf) {
       if (req.body[0].force_reset) {
-        await db.query("UPDATE user SET password = NULL WHERE steam_id = ?", [req.user?.steam_id]);
+        await db.query("UPDATE user SET password = NULL WHERE id = ?", [userId]);
       } else if (password && userToBeUpdated[0].password) {
         const isOldPassMatching = await compare(oldPassword, userToBeUpdated[0].password);
         if (!isOldPassMatching) {
@@ -356,7 +388,7 @@ router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
       }
       updateUser = {
         api_key: apiKey,
-        password: userToBeUpdated[0].username == null
+        password: userToBeUpdated[0].username == null || !password
           ? null
           : hashSync(password, 10),
         challonge_api_key: challongeApiKey
@@ -370,10 +402,10 @@ router.put("/", Utils.ensureAuthenticated, async (req, res, next) => {
       res.status(412).json({ message: "No update data has been provided." });
       return;
     }
-    let sql: string = "UPDATE user SET ? WHERE steam_id = ?";
-    await db.query(sql, [updateUser, steamId]);
+    let sql: string = "UPDATE user SET ? WHERE id = ?";
+    await db.query(sql, [updateUser, userId]);
     // If we're updating ourselves we need to update their session. Force a reload of session.
-    if (req.user && req.user.steam_id == req.body[0].steam_id) {
+    if (req.user && isSelf) {
       // Check if the user being updated has admin access to begin with.
       if (Utils.adminCheck(req.user)) {
         req.user.super_admin = isSuperAdmin;
