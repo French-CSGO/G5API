@@ -11,6 +11,18 @@ interface SteamVersionResponse {
     };
 }
 
+export interface PauseResult {
+  done: boolean;
+  /** Why the server refused, in English, when it said so. */
+  reason?: string;
+}
+
+/** Reads the reply of matchzy_pause / matchzy_unpause: "[MatchZy] Refused: <reason>" when nothing was done. */
+export function readPauseReply(response: string): PauseResult {
+  const refused = response.match(/Refused: ([^\r\n]+)/);
+  return refused ? { done: false, reason: refused[1].trim() } : { done: true };
+}
+
 /**
  * Creates a new server object to run various tasks.
  * @class
@@ -251,38 +263,39 @@ class ServerRcon {
   }
 
   /**
-   * Function that will call a pause to the current match. This acts as an admin pause, and will have no time limit.
+   * Pauses the match with a technical pause that only the panel or an admin can lift, without a time limit.
+   * It is not counted in the technical pauses of the teams. Before MatchZy 0.9.5 it is an admin pause.
    * @function
-   * @returns True if we succeed, false otherwise.
+   * @returns Whether the match was paused, and the reason given by the server otherwise.
    */
-  async pauseMatch(): Promise<boolean> {
-    try {
-      if (process.env.NODE_ENV === "test") {
-        return false;
-      }
-      await this.execute("css_forcepause");
-      return true;
-    } catch (err) {
-      console.error("RCON error on pause: " + (err as Error).toString());
-      return false;
-    }
+  async pauseMatch(): Promise<PauseResult> {
+    return this.runPauseCommand("matchzy_pause", "css_forcepause");
   }
 
   /**
-   * Function that will call an unpause to the current match. This acts as an admin pause, and will have no time limit.
+   * Unpauses the match, whoever paused it.
    * @function
-   * @returns True if we succeed, false otherwise.
+   * @returns Whether the match was unpaused, and the reason given by the server otherwise.
    */
-  async unpauseMatch(): Promise<boolean> {
+  async unpauseMatch(): Promise<PauseResult> {
+    return this.runPauseCommand("matchzy_unpause", "css_forceunpause");
+  }
+
+  /** Runs a pause command, or the one of the versions of MatchZy before 0.9.5 when the server does not know it. */
+  private async runPauseCommand(command: string, oldCommand: string): Promise<PauseResult> {
     try {
       if (process.env.NODE_ENV === "test") {
-        return false;
+        return { done: false };
       }
-      await this.execute("css_forceunpause");
-      return true;
+      const response: string = (await this.execute(command)) ?? "";
+      if (/unknown command/i.test(response)) {
+        await this.execute(oldCommand);
+        return { done: true };
+      }
+      return readPauseReply(response);
     } catch (err) {
-      console.error("RCON error on unpause server: " + (err as Error).toString());
-      return false;
+      console.error(`RCON error on ${command}: ${(err as Error).toString()}`);
+      return { done: false };
     }
   }
 

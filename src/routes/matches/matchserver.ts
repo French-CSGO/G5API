@@ -16,7 +16,7 @@ import { releaseServer } from "../../services/serverreservation.js";
 
 import Utils from "../../utility/utils.js";
 
-import GameServer from "../../utility/serverrcon.js";
+import GameServer, { PauseResult } from "../../utility/serverrcon.js";
 
 import config from "config";
 
@@ -496,7 +496,7 @@ router.put(
  *
  *  /matches/:match_id/pause:
  *   get:
- *     description: Sends the css_forcepause command to a given match.
+ *     description: Pauses a match with a technical pause that only the panel or an admin can lift.
  *     produces:
  *       - application/json
  *     parameters:
@@ -536,12 +536,14 @@ router.get(
         return;
       } else {
         let serverUpdate: GameServer = await getGameServer(req.params.match_id);
-        let rconResponse: boolean = await serverUpdate.pauseMatch();
-        if (rconResponse) {
+        const result: PauseResult = await serverUpdate.pauseMatch();
+        if (result.done) {
           res.json({ message: "Match paused." });
         } else {
           res.json({
-            message: "Match not paused. Check server log for details.",
+            message: result.reason
+              ? `Match not paused: ${result.reason}.`
+              : "Match not paused. Check server log for details.",
           });
         }
         return;
@@ -558,7 +560,7 @@ router.get(
  *
  *  /matches/:match_id/unpause:
  *   get:
- *     description: Sends the css_forceunpause command to a given match.
+ *     description: Unpauses a match.
  *     produces:
  *       - application/json
  *     parameters:
@@ -598,12 +600,14 @@ router.get(
         return;
       } else {
         let serverUpdate: GameServer = await getGameServer(req.params.match_id);
-        let rconResponse: boolean = await serverUpdate.unpauseMatch();
-        if (rconResponse) {
+        const result: PauseResult = await serverUpdate.unpauseMatch();
+        if (result.done) {
           res.json({ message: "Match unpaused." });
         } else {
           res.json({
-            message: "Match not unpaused. Check server log for details.",
+            message: result.reason
+              ? `Match not unpaused: ${result.reason}.`
+              : "Match not unpaused. Check server log for details.",
           });
         }
         return;

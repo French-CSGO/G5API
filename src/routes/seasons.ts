@@ -20,13 +20,20 @@ import { SeasonCvarObject } from "../types/seasons/SeasonCvarObject.js";
 
 import { ToornamentTournament } from "../types/toornament/ToornamentTournament.js";
 import { ToornamentParticipant } from "../types/toornament/ToornamentParticipant.js";
-import { ToornamentTokenResponse } from "../types/toornament/ToornamentTokenResponse.js";
 import { ToornamentMatch } from "../types/toornament/ToornamentMatch.js";
 
 import { getSetting, getSettingBool } from "../services/settings.js";
 import { parseChannel, SEASON_CHANNELS, sendSeasonTest, updateScoreboard } from "../services/discord.js";
 import { importParticipants } from "../services/teamimport.js";
-import { maxMapsFromFormat } from "../services/toornament.js";
+import {
+  API_URL as TOORNAMENT_URL,
+  getToornamentToken,
+  isCs2Tournament,
+  listMatchGames,
+  listTournaments,
+  maxMapsFromFormat,
+  parseTournamentId
+} from "../services/toornament.js";
 import {
   CHALLONGE_V2_BASE,
   challongeHeaders,
@@ -752,42 +759,23 @@ router.post("/challonge", Utils.ensureAuthenticated, async (req, res, next) => {
 
 async function handleToornamentImport(tournamentId: string, userId: number, reqBody: any) {
 
-  const clientId: string = getSetting("toornament.clientId");
-  const clientSecret: string = getSetting("toornament.clientSecret");
+  const token: string = await getToornamentToken();
   const apiKey: string = getSetting("toornament.apiKey");
 
-  if (!clientId || !clientSecret || !apiKey) {
-    throw new Error("Missing Toornament credentials in environment variables");
-  }
-
-
-  const tokenResponse = await fetch("https://api.toornament.com/oauth/v2/token", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      grant_type: "client_credentials",
-      client_id: clientId,
-      client_secret: clientSecret,
-      scope: 'organizer:admin organizer:view organizer:result organizer:participant'
-    }),
-  });
-
-  const tokenData = await tokenResponse.json() as ToornamentTokenResponse;
-  if (!tokenData.access_token) throw new Error("Toornament Auth Failed");
-
-  const cleanId = tournamentId.replace(/^t:/, '');
-  if (!/^\d+$/.test(cleanId)) throw new Error("Invalid Toornament tournament ID.");
+  const cleanId: string | null = parseTournamentId(tournamentId);
+  if (!cleanId) throw new Error("Invalid Toornament tournament ID.");
 
   const toornamentResponse = await fetch(
-    `https://api.toornament.com/organizer/v2/tournaments/${cleanId}`,
+    `${TOORNAMENT_URL}/organizer/v2/tournaments/${encodeURIComponent(cleanId)}`,
     {
       headers: {
-        "Authorization": `Bearer ${tokenData.access_token}`,
+        "Authorization": `Bearer ${token}`,
         "x-api-key": apiKey 
       }
     }
   );
 
+  if (!toornamentResponse.ok) throw new Error(`Toornament: HTTP ${toornamentResponse.status}`);
   const tournamentData = await toornamentResponse.json() as ToornamentTournament;
 
   const logoUrl = tournamentData.logo ? tournamentData.logo.logo_medium : null;
@@ -796,9 +784,9 @@ async function handleToornamentImport(tournamentId: string, userId: number, reqB
   let seasonData = {
     user_id: userId,
     name: tournamentData.name,
-    start_date: new Date(tournamentData.scheduled_date_start), 
+    start_date: tournamentData.scheduled_date_start ? new Date(tournamentData.scheduled_date_start) : new Date(),
     is_challonge: true, 
-    challonge_url: tournamentId ,
+    challonge_url: `t:${cleanId}`,
     challonge_svg : logoUrl
   };
   
@@ -811,10 +799,10 @@ async function handleToornamentImport(tournamentId: string, userId: number, reqB
 
   while (hasMore) {
     const participantsResponse = await fetch(
-      `https://api.toornament.com/organizer/v2/participants?tournament_ids=${cleanId}`,
+      `${TOORNAMENT_URL}/organizer/v2/participants?tournament_ids=${encodeURIComponent(cleanId)}`,
       {
         headers: {
-          "Authorization": `Bearer ${tokenData.access_token}`,
+          "Authorization": `Bearer ${token}`,
           "x-api-key": apiKey,
           "Range": `participants=${rangeStart}-${rangeStart + 49}`
         }
@@ -847,27 +835,55 @@ async function handleToornamentImport(tournamentId: string, userId: number, reqB
   };
 }
 
-async function getToornamentToken(): Promise<string> {
-  const clientId: string = getSetting("toornament.clientId");
-  const clientSecret: string = getSetting("toornament.clientSecret");
-  const apiKey: string = getSetting("toornament.apiKey");
-  if (!clientId || !clientSecret || !apiKey) {
-    throw new Error("Missing Toornament credentials in config");
+/**
+ * @swagger
+ *
+ * /seasons/toornament/tournaments:
+ *   get:
+ *     description: Counter-Strike 2 tournaments of the Toornament application, or every tournament with `all=1`. Admins only.
+ *     produces:
+ *       - application/json
+ *     parameters:
+ *       - name: all
+ *         in: query
+ *         schema:
+ *           type: integer
+ *     tags:
+ *       - seasons
+ *     responses:
+ *       200:
+ *         description: Tournaments, the latest first, with whether a season was already made from each one.
+ *       403:
+ *         $ref: '#/components/responses/Unauthorized'
+ *       500:
+ *         $ref: '#/components/responses/Error'
+ */
+router.get("/toornament/tournaments", Utils.ensureAuthenticated, async (req, res) => {
+  try {
+    if (!Utils.adminCheck(req.user!)) {
+      return res.status(403).json({ message: "Only admins can list the Toornament tournaments." });
+    }
+    const all: ToornamentTournament[] = await listTournaments();
+    const tournaments: ToornamentTournament[] = req.query.all === "1" ? all : all.filter(isCs2Tournament);
+    const seasons: RowDataPacket[] = await db.query(
+      "SELECT DISTINCT challonge_url FROM season WHERE is_challonge = 1 AND challonge_url LIKE 't:%'"
+    );
+    const imported: Set<string> = new Set(seasons.map((season) => season.challonge_url));
+    res.json({
+      tournaments: tournaments.map((tournament) => ({
+        id: String(tournament.id),
+        name: tournament.full_name || tournament.name,
+        status: tournament.status ?? null,
+        start_date: tournament.scheduled_date_start ?? null,
+        imported: imported.has(`t:${tournament.id}`)
+      })),
+      hidden: all.length - tournaments.length
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ message: (err as Error).message });
   }
-  const tokenResponse = await fetch("https://api.toornament.com/oauth/v2/token", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      grant_type: "client_credentials",
-      client_id: clientId,
-      client_secret: clientSecret,
-      scope: "organizer:admin organizer:view organizer:result organizer:participant"
-    })
-  });
-  const tokenData = await tokenResponse.json() as ToornamentTokenResponse;
-  if (!tokenData.access_token) throw new Error("Toornament Auth Failed");
-  return tokenData.access_token;
-}
+});
 
 async function getSeasonToornamentId(seasonId: number): Promise<string> {
   const seasons: RowDataPacket[] = await db.query(
@@ -899,7 +915,7 @@ router.get("/:season_id/toornament/matches", Utils.ensureAuthenticated, async (r
       }
     }
 
-    let url = `https://api.toornament.com/organizer/v2/matches?tournament_ids=${tournamentId}`;
+    let url = `${TOORNAMENT_URL}/organizer/v2/matches?tournament_ids=${tournamentId}`;
     if (participantId) url += `&participant_ids=${participantId}`;
     if (status) url += `&statuses=${status}`;
     if (stage_id) url += `&stage_ids=${stage_id}`;
@@ -944,11 +960,14 @@ router.get("/:season_id/toornament/matches", Utils.ensureAuthenticated, async (r
     }
     const teamByChallongeId = new Map(localTeams.map(t => [String(t.challonge_team_id), t]));
 
-    // Find existing G5 matches for this season by toornament_id (precise) or team pair (fallback)
+    // Find existing G5 matches for this season by toornament_id (precise) or team pair (fallback).
+    // A cancelled match is left out: its Toornament match can be created again.
     const g5Matches: RowDataPacket[] = await db.query(
-      "SELECT id, team1_id, team2_id, toornament_id FROM `match` WHERE season_id = ? AND toornament_unlinked = 0",
+      "SELECT id, team1_id, team2_id, toornament_id, end_time FROM `match` WHERE season_id = ? AND toornament_unlinked = 0 " +
+        "AND (cancelled IS NULL OR cancelled = 0) ORDER BY id",
       [seasonId]
     );
+    const liveG5Matches: Set<number> = new Set(g5Matches.filter((m) => !m.end_time).map((m) => m.id));
     const g5ByToornamentId = new Map<string, number>();
     const g5MatchMap = new Map<string, number>();
     for (const m of g5Matches) {
@@ -974,13 +993,56 @@ router.get("/:season_id/toornament/matches", Utils.ensureAuthenticated, async (r
       const g5_match_id =
         g5ByToornamentId.get(String(match.id)) ??
         ((t1 && t2) ? (g5MatchMap.get(`${t1}:${t2}`) ?? null) : null);
-      return { ...match, opponents: enrichedOpponents, g5_match_id };
+      const g5_live: boolean = g5_match_id !== null && liveG5Matches.has(g5_match_id);
+      return { ...match, opponents: enrichedOpponents, g5_match_id, g5_live };
     });
 
     res.json({ matches: enriched });
   } catch (err) {
     console.error(err);
     res.status(500).json({ message: (err as Error).toString() });
+  }
+});
+
+/**
+ * @swagger
+ *
+ * /seasons/{season_id}/toornament/matches/{match_id}/games:
+ *   get:
+ *     description: Maps of a Toornament match of the season, with their score.
+ *     produces:
+ *       - application/json
+ *     tags:
+ *       - seasons
+ *     responses:
+ *       200:
+ *         description: Maps in order. "map" is null while it is not known.
+ *       404:
+ *         $ref: '#/components/responses/NotFound'
+ *       500:
+ *         $ref: '#/components/responses/Error'
+ */
+router.get("/:season_id/toornament/matches/:toornament_match_id/games", Utils.ensureAuthenticated, async (req, res) => {
+  try {
+    const tournamentId: string = await getSeasonToornamentId(parseInt(req.params.season_id));
+    const matchId: string = req.params.toornament_match_id;
+    const games = /^\d+$/.test(matchId) ? await listMatchGames(tournamentId, matchId) : null;
+    if (!games) return res.status(404).json({ message: "This match is not in the tournament of the season." });
+    res.json({
+      games: games
+        .sort((a, b) => a.number - b.number)
+        .map((game) => ({
+          number: game.number,
+          status: game.status,
+          map: game.properties?.map || null,
+          opponents: [...(game.opponents ?? [])]
+            .sort((a, b) => a.number - b.number)
+            .map((opponent) => ({ score: opponent.score ?? null, result: opponent.result ?? null }))
+        }))
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ message: (err as Error).message });
   }
 });
 
@@ -992,7 +1054,7 @@ router.get("/:season_id/toornament/stages", Utils.ensureAuthenticated, async (re
     const apiKey: string = getSetting("toornament.apiKey");
 
     const response = await fetch(
-      `https://api.toornament.com/organizer/v2/stages?tournament_ids=${tournamentId}`,
+      `${TOORNAMENT_URL}/organizer/v2/stages?tournament_ids=${tournamentId}`,
       {
         headers: {
           "Authorization": `Bearer ${token}`,
@@ -1029,7 +1091,7 @@ router.get("/:season_id/toornament/matches/:toornament_match_id/prefill", Utils.
     if (season?.cvars) season.cvars = JSON.parse(season.cvars);
 
     // Get the Toornament match
-    const matchUrl = new URL(`https://api.toornament.com/organizer/v2/matches/${encodeURIComponent(toornamentMatchId)}`);
+    const matchUrl = new URL(`${TOORNAMENT_URL}/organizer/v2/matches/${encodeURIComponent(toornamentMatchId)}`);
     matchUrl.searchParams.set("tournament_ids", String(tournamentId));
     const matchResponse = await fetch(
       matchUrl.toString(),
@@ -1072,7 +1134,7 @@ router.get("/:season_id/toornament/matches/:toornament_match_id/prefill", Utils.
 
     if (!fmt && !resolvedByRoundDefault && tMatch.stage_id) {
       const stageResp = await fetch(
-        `https://api.toornament.com/organizer/v2/stages?tournament_ids=${tournamentId}`,
+        `${TOORNAMENT_URL}/organizer/v2/stages?tournament_ids=${tournamentId}`,
         {
           headers: {
             "Authorization": `Bearer ${token}`,
@@ -1134,7 +1196,7 @@ router.get("/:season_id/toornament/rounds", Utils.ensureAuthenticated, async (re
     const token = await getToornamentToken();
     const apiKey: string = getSetting("toornament.apiKey");
 
-    const stagesResp = await fetch(`https://api.toornament.com/organizer/v2/stages?tournament_ids=${tournamentId}`, {
+    const stagesResp = await fetch(`${TOORNAMENT_URL}/organizer/v2/stages?tournament_ids=${tournamentId}`, {
       headers: { "Authorization": `Bearer ${token}`, "x-api-key": apiKey, "Range": "stages=0-49" }
     });
     if (!stagesResp.ok) {
@@ -1147,7 +1209,7 @@ router.get("/:season_id/toornament/rounds", Utils.ensureAuthenticated, async (re
     let roundsStart = 0;
     let roundsMore = true;
     while (roundsMore) {
-      const resp = await fetch(`https://api.toornament.com/organizer/v2/rounds?tournament_ids=${tournamentId}`, {
+      const resp = await fetch(`${TOORNAMENT_URL}/organizer/v2/rounds?tournament_ids=${tournamentId}`, {
         headers: { "Authorization": `Bearer ${token}`, "x-api-key": apiKey, "Range": `rounds=${roundsStart}-${roundsStart + 49}` }
       });
       if (!resp.ok) {
@@ -1247,7 +1309,7 @@ router.get("/:season_id/toornament/groups", Utils.ensureAuthenticated, async (re
     const token = await getToornamentToken();
     const apiKey: string = getSetting("toornament.apiKey");
 
-    const stagesResp = await fetch(`https://api.toornament.com/organizer/v2/stages?tournament_ids=${tournamentId}`, {
+    const stagesResp = await fetch(`${TOORNAMENT_URL}/organizer/v2/stages?tournament_ids=${tournamentId}`, {
       headers: { "Authorization": `Bearer ${token}`, "x-api-key": apiKey, "Range": "stages=0-49" }
     });
     if (!stagesResp.ok) throw new Error(`Toornament stages error ${stagesResp.status}`);
@@ -1258,7 +1320,7 @@ router.get("/:season_id/toornament/groups", Utils.ensureAuthenticated, async (re
     let start = 0;
     let hasMore = true;
     while (hasMore) {
-      const resp = await fetch(`https://api.toornament.com/organizer/v2/groups?tournament_ids=${tournamentId}`, {
+      const resp = await fetch(`${TOORNAMENT_URL}/organizer/v2/groups?tournament_ids=${tournamentId}`, {
         headers: { "Authorization": `Bearer ${token}`, "x-api-key": apiKey, "Range": `groups=${start}-${start + 49}` }
       });
       if (!resp.ok) break;
@@ -1307,7 +1369,7 @@ router.patch("/:season_id/toornament/rounds/:round_id/schedule", Utils.ensureAut
     let hasMore = true;
     while (hasMore) {
       const response = await fetch(
-        `https://api.toornament.com/organizer/v2/matches?tournament_ids=${tournamentId}&round_ids=${roundId}`,
+        `${TOORNAMENT_URL}/organizer/v2/matches?tournament_ids=${tournamentId}&round_ids=${roundId}`,
         {
           headers: {
             "Authorization": `Bearer ${token}`,
@@ -1331,7 +1393,7 @@ router.patch("/:season_id/toornament/rounds/:round_id/schedule", Utils.ensureAut
 
     // PATCH each match
     await Promise.all(allMatches.map(match =>
-      fetch(`https://api.toornament.com/organizer/v2/matches/${match.id}`, {
+      fetch(`${TOORNAMENT_URL}/organizer/v2/matches/${match.id}`, {
         method: "PATCH",
         headers: {
           "Authorization": `Bearer ${token}`,
@@ -1359,7 +1421,7 @@ router.patch("/:season_id/toornament/matches/:match_id/schedule", Utils.ensureAu
     const token = await getToornamentToken();
     const apiKey: string = getSetting("toornament.apiKey");
 
-    await fetch(`https://api.toornament.com/organizer/v2/matches/${matchId}`, {
+    await fetch(`${TOORNAMENT_URL}/organizer/v2/matches/${matchId}`, {
       method: "PATCH",
       headers: {
         "Authorization": `Bearer ${token}`,

@@ -7,6 +7,8 @@ import { db } from "../services/db.js";
 import { getSetting } from "./settings.js";
 import { ToornamentTokenResponse } from "../types/toornament/ToornamentTokenResponse.js";
 import { ToornamentMatch } from "../types/toornament/ToornamentMatch.js";
+import { ToornamentGame } from "../types/toornament/ToornamentGame.js";
+import { ToornamentTournament } from "../types/toornament/ToornamentTournament.js";
 
 type ToornamentResult = "win" | "loss" | "draw" | null;
 /** Result of a series: null while it is played, or when it was stopped before its end. */
@@ -19,7 +21,7 @@ interface ResolvedMatch {
 }
 
 /** The tests replace it with a local server. */
-const API_URL: string = process.env.TOORNAMENT_API_URL ?? "https://api.toornament.com";
+export const API_URL: string = process.env.TOORNAMENT_API_URL ?? "https://api.toornament.com";
 const REQUEST_TIMEOUT_MS = 15000;
 /** A token is renewed a little before it expires. */
 const TOKEN_MARGIN_MS = 5 * 60 * 1000;
@@ -60,7 +62,8 @@ export async function getSeriesOutcome(
   return Number(ended[0].cnt) >= (Number(maxMaps) || 1) ? "draw" : null;
 }
 
-async function getToken(): Promise<string> {
+/** Token of the organizer API, kept until it expires. */
+export async function getToornamentToken(): Promise<string> {
   const clientId: string = getSetting("toornament.clientId");
   const clientSecret: string = getSetting("toornament.clientSecret");
   if (!clientId || !clientSecret || !getSetting("toornament.apiKey")) {
@@ -95,7 +98,7 @@ async function callToornament(
   isRetry: boolean = false
 ): Promise<Response> {
   const headers: Record<string, string> = {
-    "Authorization": `Bearer ${await getToken()}`,
+    "Authorization": `Bearer ${await getToornamentToken()}`,
     "x-api-key": getSetting("toornament.apiKey"),
     "Content-Type": "application/json"
   };
@@ -111,6 +114,56 @@ async function callToornament(
     return callToornament(path, options, true);
   }
   return response;
+}
+
+/** Reads every page of a list. */
+async function listAll<T>(path: string, unit: string, pageSize: number): Promise<T[]> {
+  const items: T[] = [];
+  for (;;) {
+    const response = await callToornament(path, { range: `${unit}=${items.length}-${items.length + pageSize - 1}` });
+    if (!response.ok) throw new Error(`Toornament: HTTP ${response.status}`);
+    const page = await response.json() as T[];
+    items.push(...page);
+    const total = Number(response.headers.get("Content-Range")?.split("/")[1]);
+    if (!page.length || !(items.length < total)) return items;
+  }
+}
+
+/** ID of a tournament given as "t:ID", its ID or the URL of one of its pages. Null when there is none. */
+export function parseTournamentId(value: string): string | null {
+  const text: string = String(value ?? "").trim().replace(/^t:/, "").trim();
+  if (/^\d+$/.test(text)) return text;
+  let url: URL;
+  try {
+    url = new URL(/^https?:\/\//i.test(text) ? text : `https://${text}`);
+  } catch {
+    return null;
+  }
+  if (url.hostname !== "toornament.com" && !url.hostname.endsWith(".toornament.com")) return null;
+  const parts: string[] = url.pathname.split("/");
+  const id: string | undefined = parts[parts.indexOf("tournaments") + 1];
+  return parts.includes("tournaments") && /^\d+$/.test(id ?? "") ? id : null;
+}
+
+/** Whether a tournament is one of Counter-Strike 2. */
+export function isCs2Tournament(tournament: ToornamentTournament): boolean {
+  return /counter[-_ ]?strike[-_ ]?2|^cs[-_ ]?2$/i.test(tournament.discipline ?? "");
+}
+
+/** Tournaments of the Toornament application, the latest first. */
+export async function listTournaments(): Promise<ToornamentTournament[]> {
+  return listAll<ToornamentTournament>("/tournaments?sort=scheduled_desc", "tournaments", 50);
+}
+
+/** Maps of a match with their score. Null when the match is not one of the tournament. */
+export async function listMatchGames(tournamentId: string, matchId: string): Promise<ToornamentGame[] | null> {
+  const path = `/matches/${encodeURIComponent(matchId)}`;
+  const response = await callToornament(path);
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(`Toornament: HTTP ${response.status}`);
+  const match = await response.json() as ToornamentMatch;
+  if (String(match.tournament_id) !== tournamentId) return null;
+  return listAll<ToornamentGame>(`${path}/games`, "games", 50);
 }
 
 /** Sends the first body that Toornament accepts: some disciplines have no `map` property. */
