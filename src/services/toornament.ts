@@ -133,7 +133,16 @@ async function listAll<T>(path: string, unit: string, pageSize: number): Promise
 export function parseTournamentId(value: string): string | null {
   const text: string = String(value ?? "").trim().replace(/^t:/, "").trim();
   if (/^\d+$/.test(text)) return text;
-  return text.match(/toornament\.com\/.*\btournaments\/(\d+)/i)?.[1] ?? null;
+  let url: URL;
+  try {
+    url = new URL(/^https?:\/\//i.test(text) ? text : `https://${text}`);
+  } catch {
+    return null;
+  }
+  if (url.hostname !== "toornament.com" && !url.hostname.endsWith(".toornament.com")) return null;
+  const parts: string[] = url.pathname.split("/");
+  const id: string | undefined = parts[parts.indexOf("tournaments") + 1];
+  return parts.includes("tournaments") && /^\d+$/.test(id ?? "") ? id : null;
 }
 
 /** Whether a tournament is one of Counter-Strike 2. */

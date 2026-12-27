@@ -766,7 +766,7 @@ async function handleToornamentImport(tournamentId: string, userId: number, reqB
   if (!cleanId) throw new Error("Invalid Toornament tournament ID.");
 
   const toornamentResponse = await fetch(
-    `${TOORNAMENT_URL}/organizer/v2/tournaments/${cleanId}`,
+    `${TOORNAMENT_URL}/organizer/v2/tournaments/${encodeURIComponent(cleanId)}`,
     {
       headers: {
         "Authorization": `Bearer ${token}`,
@@ -799,7 +799,7 @@ async function handleToornamentImport(tournamentId: string, userId: number, reqB
 
   while (hasMore) {
     const participantsResponse = await fetch(
-      `${TOORNAMENT_URL}/organizer/v2/participants?tournament_ids=${cleanId}`,
+      `${TOORNAMENT_URL}/organizer/v2/participants?tournament_ids=${encodeURIComponent(cleanId)}`,
       {
         headers: {
           "Authorization": `Bearer ${token}`,

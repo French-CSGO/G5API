@@ -97,7 +97,9 @@ describe("Toornament seasons", () => {
     expect(parseTournamentId("t:123")).toEqual("123");
     expect(parseTournamentId(" 123 ")).toEqual("123");
     expect(parseTournamentId("t:https://play.toornament.com/en_US/tournaments/456/stages/1/")).toEqual("456");
-    for (const value of ["", "t:", "abc", "12a", "https://example.com/tournaments/456"]) expect(parseTournamentId(value)).toBe(null);
+    expect(parseTournamentId("organizer.toornament.com/tournaments/456/settings")).toEqual("456");
+    for (const value of ["", "t:", "abc", "12a", "https://example.com/tournaments/456", "https://toornament.com.example.com/tournaments/456",
+      "https://play.toornament.com/456", "https://play.toornament.com/tournaments/", "toornament.com/".repeat(5000)]) expect(parseTournamentId(value)).toBe(null);
   });
 
   it("Should list the CS2 tournaments of every page, with the imported ones.", async () => {
