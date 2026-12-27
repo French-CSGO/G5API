@@ -50,6 +50,8 @@ const DEFAULTS: Record<string, string> = {
 
   // Challonge
   "challonge.apiKey": "",
+  // Clés de réserve (tableau JSON), voir challongekeys.ts
+  "challonge.apiKeys": "[]",
   "challonge.requestCount": "0",
 
   // Discord notification channels (JSON arrays of channel IDs)
@@ -81,10 +83,14 @@ const DEFAULTS: Record<string, string> = {
  */
 export async function loadSettings(): Promise<void> {
   try {
-    const rows: RowDataPacket[] = await db.query(
-      "SELECT setting_key, setting_value FROM settings",
-      []
-    );
+    let rows: RowDataPacket[];
+    let writes: number;
+    do {
+      // Read again if a value was cached meanwhile: it would be replaced by the old one.
+      writes = cachedWrites;
+      await pendingWrites;
+      rows = await db.query("SELECT setting_key, setting_value FROM settings", []);
+    } while (writes !== cachedWrites);
     const existingKeys = new Set<string>();
     for (const row of rows) {
       cache.set(row.setting_key, row.setting_value);
@@ -146,12 +152,31 @@ export function getAllSettings(): Record<string, string> {
  * Utiliser pour les clés fréquemment écrites (ex: compteurs).
  */
 export function setSettingCached(key: string, value: string): void {
-  cache.set(key, value);
-  db.query(
-    "INSERT INTO settings (setting_key, setting_value) VALUES (?, ?) " +
-    "ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value), updated_at = NOW()",
-    [key, value]
-  ).catch((err: unknown) => console.error("[Settings] setSettingCached DB error:", err));
+  setSettingsCached({ [key]: value });
+}
+
+/** Writes not in the database yet, one after the other: the last value is always the one kept. */
+let pendingWrites: Promise<void> = Promise.resolve();
+let cachedWrites = 0;
+
+/**
+ * Même chose pour plusieurs clés, écrites ensemble. La promesse se termine quand elles sont en DB.
+ */
+export function setSettingsCached(entries: Record<string, string>): Promise<void> {
+  for (const [key, value] of Object.entries(entries)) cache.set(key, value);
+  cachedWrites++;
+  pendingWrites = pendingWrites.then(async () => {
+    try {
+      await db.query(
+        "INSERT INTO settings (setting_key, setting_value) VALUES ? " +
+        "ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value), updated_at = NOW()",
+        [Object.entries(entries)]
+      );
+    } catch (err) {
+      console.error("[Settings] setSettingsCached DB error:", err);
+    }
+  });
+  return pendingWrites;
 }
 
 /**

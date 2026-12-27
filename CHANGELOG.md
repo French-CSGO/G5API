@@ -3,6 +3,8 @@
 ## [Unreleased]
 
 ### Features
+- **Challonge** : plusieurs clés API (`/settings/challonge/keys`, super admins). Quand la limite de la clé en cours est atteinte (erreur 429), la requête est relancée avec la suivante, et la clé épuisée est supprimée. Si aucune clé ne passe, aucune n'est supprimée
+- **TeamSpeak** : salons de toutes les équipes d'une saison (`GET /integrations/teamspeak/seasons/:id`), enregistrés en une fois (`PUT /integrations/teamspeak/teams`)
 - **Pause depuis le panel** : pause technique que seuls le panel ou un admin peuvent lever, hors quota des équipes (`matchzy_pause` de MatchZy 0.9.5) ; pause admin comme avant avec une version plus ancienne. Si le serveur refuse, la raison est donnée
 - **Toornament** : liste des tournois de l'application (`GET /seasons/toornament/tournaments`, admins), import avec l'URL d'un tournoi, et maps d'une rencontre avec leur score (`GET /seasons/:id/toornament/matches/:match_id/games`)
 - **Toornament** : la liste des rencontres indique si notre match est en cours (`g5_live`)

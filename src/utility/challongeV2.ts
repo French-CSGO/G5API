@@ -6,11 +6,11 @@
 
 export const CHALLONGE_V2_BASE = "https://api.challonge.com/v2.1";
 
-import { getSettingInt, setSettingCached } from "../services/settings.js";
+import { fetchWithChallongeKeys } from "../services/challongekeys.js";
 
+/** Fetch for Challonge. The key of the request is replaced by the one in use, or by a spare one once its limit is reached. */
 export async function challongeFetch(url: string, options?: RequestInit): Promise<Response> {
-  setSettingCached("challonge.requestCount", String(getSettingInt("challonge.requestCount") + 1));
-  return fetch(url, options);
+  return fetchWithChallongeKeys(url, options);
 }
 
 /** Returns the required headers for every Challonge v2.1 request (API key auth). */

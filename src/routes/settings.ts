@@ -8,7 +8,8 @@
 
 import { Router } from "express";
 import Utils from "../utility/utils.js";
-import { getAllSettings, setSettings, reloadServices } from "../services/settings.js";
+import { getAllSettings, getSettingInt, setSettings, reloadServices } from "../services/settings.js";
+import { addChallongeKeys, deleteChallongeKey, listChallongeKeys } from "../services/challongekeys.js";
 import { Request, Response, NextFunction } from "express";
 
 // Middleware : accessible aux super_admins uniquement
@@ -37,6 +38,8 @@ const router = Router();
  */
 router.get("/", Utils.ensureAuthenticated, requireSuperAdmin, async (req: Request, res: Response) => {
   const settings = getAllSettings();
+  // Only given by /settings/challonge/keys, without their value.
+  delete settings["challonge.apiKeys"];
   // Masque les tokens/clés sensibles si demandé avec ?safe=1
   if (req.query.safe === "1") {
     const safe: Record<string, string> = {};
@@ -117,6 +120,59 @@ router.put("/", Utils.ensureAuthenticated, requireSuperAdmin, async (req: Reques
     if (err instanceof Error) return res.status(500).json({ message: err.message });
     return res.status(500).json({ message: "Erreur interne." });
   }
+});
+
+/**
+ * @swagger
+ * /settings/challonge/keys:
+ *   get:
+ *     summary: Clés API Challonge, sans leur valeur ; la première est celle utilisée
+ *     tags: [Settings]
+ *     responses:
+ *       200:
+ *         description: "{ keys: [{ id, label, active }], request_count }"
+ *   post:
+ *     summary: Ajoute des clés de réserve, utilisées quand la limite de la clé en cours est atteinte
+ *     tags: [Settings]
+ *     requestBody:
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             properties:
+ *               keys:
+ *                 type: array
+ *                 items:
+ *                   type: string
+ * /settings/challonge/keys/{id}:
+ *   delete:
+ *     summary: Supprime une clé
+ *     tags: [Settings]
+ */
+const challongeKeys = (): object => ({
+  keys: listChallongeKeys(),
+  request_count: getSettingInt("challonge.requestCount")
+});
+
+router.get("/challonge/keys", Utils.ensureAuthenticated, requireSuperAdmin, (_req: Request, res: Response) => {
+  res.json(challongeKeys());
+});
+
+router.post("/challonge/keys", Utils.ensureAuthenticated, requireSuperAdmin, async (req: Request, res: Response) => {
+  const keys: unknown = req.body?.keys;
+  if (!Array.isArray(keys) || !keys.length || keys.length > 100) {
+    return res.status(400).json({ message: "Aucune clé à ajouter." });
+  }
+  if (keys.some((key) => typeof key !== "string" || !/^[\w-]{8,200}$/.test(key))) {
+    return res.status(400).json({ message: "Une clé n'est pas valide : lettres, chiffres, tirets uniquement." });
+  }
+  const added: number = await addChallongeKeys(keys);
+  return res.json({ added, ...challongeKeys() });
+});
+
+router.delete("/challonge/keys/:id", Utils.ensureAuthenticated, requireSuperAdmin, async (req: Request, res: Response) => {
+  if (!(await deleteChallongeKey(req.params.id))) return res.status(404).json({ message: "Clé introuvable." });
+  return res.json(challongeKeys());
 });
 
 export default router;
