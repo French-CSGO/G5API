@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, writeFileSync } from 'fs';
 import { agent } from 'supertest';
 
 // Local copy of the Toornament API: its address must be known before the app is loaded.
-const toornament = { matches: {}, patches: [], tokens: 0, refuseMap: false };
+const toornament = { matches: {}, games: {}, tournaments: [], patches: [], tokens: 0, refuseMap: false };
 const fakeApi = createServer((req, res) => {
   let body = "";
   req.on("data", (chunk) => (body += chunk));
@@ -18,6 +18,19 @@ const fakeApi = createServer((req, res) => {
       toornament.patches.push({ path, ...data });
       return answer(200, {});
     }
+    /** One page of a list, as asked in the Range header. */
+    const page = (items) => {
+      const [first, last] = req.headers.range.split("=")[1].split("-").map(Number);
+      res.setHeader("Content-Range", `items ${first}-${last}/${items.length}`);
+      return answer(206, items.slice(first, last + 1));
+    };
+    if (path === "/tournaments") return page(toornament.tournaments);
+    if (path.startsWith("/tournaments/")) {
+      const tournament = toornament.tournaments.find((t) => t.id === path.split("/")[2]);
+      return tournament ? answer(200, tournament) : answer(404, {});
+    }
+    if (path === "/participants") return page([{ id: "601", name: "Imported" }]);
+    if (path.endsWith("/games")) return page(toornament.games[path.split("/")[2]] ?? []);
     if (path === "/matches") return answer(200, Object.values(toornament.matches));
     const match = toornament.matches[path.split("/")[2]];
     return match ? answer(200, match) : answer(404, {});
@@ -31,6 +44,8 @@ const { db } = await import('../src/services/db.js');
 const { setSetting } = await import('../src/services/settings.js');
 const { moveMatchToServer } = await import('../src/services/matchadmin.js');
 const { default: update_toornament_match } = await import('../src/services/toornament.js');
+const { parseTournamentId } = await import('../src/services/toornament.js');
+const { readPauseReply } = await import('../src/utility/serverrcon.js');
 const { buildMatchPutBody } = await import('../src/utility/challongeV2.js');
 const { default: Utils } = await import('../src/utility/utils.js');
 
@@ -75,6 +90,89 @@ beforeAll(async () => {
   seasonId = await insert("season", { user_id: ownerId, name: "Adm", start_date: new Date(), is_challonge: 1, challonge_url: "t:777" });
   for (const key of ["clientId", "clientSecret", "apiKey"]) await setSetting(`toornament.${key}`, "x");
   await loginAs(1, 1);
+});
+
+describe("Toornament seasons", () => {
+  it("Should read the ID of a tournament.", () => {
+    expect(parseTournamentId("t:123")).toEqual("123");
+    expect(parseTournamentId(" 123 ")).toEqual("123");
+    expect(parseTournamentId("t:https://play.toornament.com/en_US/tournaments/456/stages/1/")).toEqual("456");
+    for (const value of ["", "t:", "abc", "12a", "https://example.com/tournaments/456"]) expect(parseTournamentId(value)).toBe(null);
+  });
+
+  it("Should list the CS2 tournaments of every page, with the imported ones.", async () => {
+    toornament.tournaments = Array.from({ length: 60 }, (_, i) => ({ id: String(1000 + i), name: `T${i}`, discipline: "counterstrike2" }));
+    toornament.tournaments.push({ id: "777", name: "Short", full_name: "Imported one", discipline: "counterstrike2", scheduled_date_start: "2026-12-01" });
+    toornament.tournaments.push({ id: "2000", name: "Other game", discipline: "leagueoflegends" });
+    const { body } = await request.get("/seasons/toornament/tournaments").expect(200);
+    expect(body.tournaments.length).toEqual(61);
+    expect(body.hidden).toEqual(1);
+    expect(body.tournaments.filter((t) => t.imported)).toEqual([
+      { id: "777", name: "Imported one", status: null, start_date: "2026-12-01", imported: true }
+    ]);
+    expect((await request.get("/seasons/toornament/tournaments?all=1").expect(200)).body.tournaments.length).toEqual(62);
+  });
+
+  it("Should import a tournament from its URL.", async () => {
+    const send = (tournament_id) => request.post("/seasons/challonge").send([{ tournament_id, import_teams: true }]);
+    const { body } = await send("t:https://play.toornament.com/fr/tournaments/1003/").expect(200);
+    const [season] = await db.query("SELECT name, challonge_url, start_date FROM season WHERE id = ?", [body.id]);
+    expect([season.name, season.challonge_url]).toEqual(["T3", "t:1003"]);
+    expect(new Date(season.start_date).getFullYear()).toBeGreaterThan(2000);
+    expect((await db.query("SELECT id FROM team WHERE challonge_team_id = 601")).length).toEqual(1);
+    const count = async () => Number((await db.query("SELECT COUNT(*) AS cnt FROM season"))[0].cnt);
+    const before = await count();
+    await send("t:999999").expect(500);
+    expect(await count()).toEqual(before);
+  });
+
+  it("Should give the state of our match, and leave out a cancelled one.", async () => {
+    toornamentMatch("8000");
+    const stateOf = async () => {
+      const { body } = await request.get(`/seasons/${seasonId}/toornament/matches`).expect(200);
+      const match = body.matches.find((m) => m.id === "8000");
+      return [match.g5_match_id, match.g5_live];
+    };
+    expect(await stateOf()).toEqual([null, false]);
+    const id = await insertMatch({ season_id: seasonId, toornament_id: "8000" });
+    expect(await stateOf()).toEqual([id, true]);
+    await db.query("UPDATE `match` SET end_time = NOW() WHERE id = ?", [id]);
+    expect(await stateOf()).toEqual([id, false]);
+    await db.query("UPDATE `match` SET cancelled = 1 WHERE id = ?", [id]);
+    expect(await stateOf()).toEqual([null, false]);
+    delete toornament.matches["8000"];
+  });
+
+  it("Should give the maps of a match of the season only.", async () => {
+    toornament.matches["8001"] = { id: "8001", tournament_id: "777", opponents: [] };
+    toornament.matches["8002"] = { id: "8002", tournament_id: "778", opponents: [] };
+    toornament.games["8001"] = [
+      { number: 2, status: "pending", opponents: [{ number: 1 }, { number: 2 }] },
+      { number: 1, status: "completed", properties: { map: "de_nuke" }, opponents: [{ number: 2, score: 9, result: "loss" }, { number: 1, score: 13, result: "win" }] }
+    ];
+    const { body } = await request.get(`/seasons/${seasonId}/toornament/matches/8001/games`).expect(200);
+    expect(body.games).toEqual([
+      { number: 1, status: "completed", map: "de_nuke", opponents: [{ score: 13, result: "win" }, { score: 9, result: "loss" }] },
+      { number: 2, status: "pending", map: null, opponents: [{ score: null, result: null }, { score: null, result: null }] }
+    ]);
+    for (const id of ["8002", "8003", "x"]) await request.get(`/seasons/${seasonId}/toornament/matches/${id}/games`).expect(404);
+    delete toornament.matches["8001"];
+    delete toornament.matches["8002"];
+  });
+
+  it("Should list the tournaments for the admins only.", async () => {
+    await loginAs(0, 0);
+    await request.get("/seasons/toornament/tournaments").expect(403);
+    await loginAs(1, 1);
+  });
+});
+
+describe("Pause from the panel", () => {
+  it("Should read the reply of the server.", () => {
+    expect(readPauseReply("[MatchZy] Match paused.")).toEqual({ done: true });
+    expect(readPauseReply("")).toEqual({ done: true });
+    expect(readPauseReply("[MatchZy] Refused: halftime\r\n")).toEqual({ done: false, reason: "halftime" });
+  });
 });
 
 describe("Toornament scores", () => {

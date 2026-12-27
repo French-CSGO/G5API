@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Features
+- **Pause depuis le panel** : pause technique que seuls le panel ou un admin peuvent lever, hors quota des équipes (`matchzy_pause` de MatchZy 0.9.5) ; pause admin comme avant avec une version plus ancienne. Si le serveur refuse, la raison est donnée
+- **Toornament** : liste des tournois de l'application (`GET /seasons/toornament/tournaments`, admins), import avec l'URL d'un tournoi, et maps d'une rencontre avec leur score (`GET /seasons/:id/toornament/matches/:match_id/games`)
+- **Toornament** : la liste des rencontres indique si notre match est en cours (`g5_live`)
 - **Pauses** : `GET /matches/live/pauses` donne l'état de pause des matchs en cours (type, équipe, début) et les temps morts tactiques utilisés par chaque équipe (événement `tactical_timeouts` de MatchZy 0.9.4)
 - **Veto** : `veto_first` choisit qui décide de l'ordre du veto en jeu : `team1`, `team2` ou `random` (pierre-feuille-ciseaux, par défaut comme avant) ; envoyé à MatchZy 0.9.4 dans `veto_choice`. Une autre valeur est refusée (`400`)
 - **Toornament** : déliaison d'un match (`POST /matches/:id/toornament/unlink`) ; ses résultats ne partent plus et la rencontre Toornament peut être recréée. `GET /matches/:id` indique `toornament_linked`
@@ -25,6 +28,9 @@
 - **Démos** : l'ancien endpoint d'upload vérifie le nom de fichier enregistré avant d'écrire sur le disque
 
 ### Fixes
+- **Toornament** : importer un tournoi introuvable ne crée plus une saison vide ; un tournoi sans date ne commence plus en 1970
+- **Toornament** : une rencontre dont le match a été annulé peut être recréée
+- **Dépendances** : `mysql2` 3.27
 - **Pterodactyl** : le délai d'arrêt par défaut était de 83 heures au lieu de 5 minutes ; un serveur peut de nouveau être délié de son panel
 - **Toornament / Challonge** : un match nul n'est plus donné gagné à l'équipe 2 ; un match arrêté avant la fin n'envoie plus de résultat
 - **Toornament** : les scores vont à la rencontre d'où vient le match, même si les deux équipes se rencontrent plusieurs fois ; envois dans l'ordre et sans données répétées
