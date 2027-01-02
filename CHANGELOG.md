@@ -34,6 +34,7 @@
 - **Démos** : l'ancien endpoint d'upload vérifie le nom de fichier enregistré avant d'écrire sur le disque
 
 ### Fixes
+- **Discord** : le message des matchs à lancer, comme celui du suivi, était renvoyé à chaque mise à jour quand son salon global est un webhook. Il est maintenant modifié, même si le bot ne peut pas lire l'historique du salon
 - **Équipes** : un admin peut modifier toutes les équipes et leurs joueurs, même celles d'un autre (refusé avant). Changer le propriétaire ou supprimer l'équipe reste réservé au propriétaire et aux super admins
 - **Équipes** : un identifiant Steam introuvable est refusé (`400`) sans rien enregistrer
 - **Toornament** : importer un tournoi introuvable ne crée plus une saison vide ; un tournoi sans date ne commence plus en 1970

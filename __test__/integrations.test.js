@@ -478,6 +478,24 @@ describe('Discord channels of a season', () => {
     await db.query("DELETE FROM season WHERE id = ?", [other]);
   });
 
+  it('Keeps one message in the global channels too, with a webhook as long as the real ones.', async () => {
+    const hook = `${HOOK}${"a".repeat(68)}`;
+    const channels = { "discord.channels.schedule": JSON.stringify([hook]), "discord.channels.scoreboard": JSON.stringify([hook]) };
+    await setSettings(channels);
+    sent.length = 0;
+    for (const update of [updateSchedule, updateScoreboard]) {
+      await update();
+      await update();
+    }
+    const [first, again, board, boardAgain] = sent.filter((s) => s.url.startsWith(hook));
+    expect([first, again].map((s) => [s.method, s.url])).toEqual([["POST", `${hook}?wait=true`], ["PATCH", `${hook}/messages/m1`]]);
+    expect([board.method, boardAgain.method]).toEqual(["POST", "PATCH"]);
+    // Kept after a restart, without the token of the webhook.
+    const saved = await db.query("SELECT setting_key FROM settings WHERE setting_key LIKE 'discord.msgid.s%.123456789012345678'");
+    expect(saved.length).toBe(2);
+    await setSettings({ "discord.channels.schedule": "[]", "discord.channels.scoreboard": "[]" });
+  });
+
   it('Shows the matches of a Challonge season too.', async () => {
     await setSettings({ "challonge.apiKey": "key-aaaa-0001" });
     const id = await insert("season", { user_id: userId, name: "Chal", start_date: new Date(), is_challonge: 1, challonge_url: "chal" });
