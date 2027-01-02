@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Features
+- **Challonge** : les tournois créés par quelqu'un d'autre peuvent être utilisés si le compte de la clé API en est admin. La v2.1 de Challonge les cache : ils passent par la v1, pour la lecture comme pour les scores. Un ajout refusé donne la raison, et un score refusé est écrit dans les logs
 - **Cast** : `GET /matches/cast/stream` donne l'état de pause de chaque match en cours (`pause`), envoyé dès qu'une pause commence ou se termine
 - **Équipes** : toutes les équipes sont publiques (`public_team` toujours à 1, équipes existantes comprises)
 - **Discord** : salon des vetos d'une saison séparé de celui des matchs lancés (`veto` dans `/seasons/:id/discord`) ; le salon déjà réglé est repris pour les deux

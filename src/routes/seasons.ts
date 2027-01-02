@@ -41,6 +41,7 @@ import {
   parseV2Match,
   parseV2Participant
 } from "../utility/challongeV2.js";
+import { usesChallongeV1 } from "../utility/challongeV1.js";
 
 /**
  * @swagger
@@ -1640,6 +1641,8 @@ async function getSlugForMatch(seasonId: number, challongeMatchId: number, apiKe
  *  fusionne group_id par match id. */
 async function fetchV1GroupIds(slug: string, apiKey: string): Promise<Map<number, string>> {
   const groupIds = new Map<number, string>();
+  // The matches already come from API v1, with their group.
+  if (usesChallongeV1(slug)) return groupIds;
   try {
     const resp = await challongeFetch(
       `https://api.challonge.com/v1/tournaments/${slug}/matches.json?api_key=${encodeURIComponent(apiKey)}`
@@ -1883,7 +1886,8 @@ router.post("/:season_id/challonge/tournaments", Utils.ensureAuthenticated, asyn
       { headers: challongeHeaders(apiKey) }
     );
     if (!checkResp.ok) {
-      res.status(400).json({ message: "Tournoi Challonge introuvable ou inaccessible." });
+      const reason: string = checkResp.status === 429 ? "limite de requêtes atteinte" : checkResp.status === 401 ? "clé API refusée" : "introuvable";
+      res.status(400).json({ message: `Error: tournoi Challonge ${challonge_slug} inaccessible, ${reason} (HTTP ${checkResp.status}).` });
       return;
     }
     const checkBody: any = await checkResp.json();
@@ -1898,7 +1902,8 @@ router.post("/:season_id/challonge/tournaments", Utils.ensureAuthenticated, asyn
       [seasonId, challonge_slug, label || tData.name || challonge_slug, displayOrder]
       // tData.name comes from v2.1 attributes object
     );
-    res.json({ message: "Bracket ajouté avec succès.", name: tData.name });
+    const note: string = usesChallongeV1(challonge_slug) ? " Pour envoyer les scores, le compte de la clé API doit être admin de ce tournoi." : "";
+    res.json({ message: `Bracket ajouté avec succès.${note}`, name: tData.name });
   } catch (err) {
     console.error(err);
     res.status(500).json({ message: (err as Error).toString() });

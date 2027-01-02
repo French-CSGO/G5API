@@ -50,6 +50,7 @@ const { getShutdownDelay, importPanelFromSettings, startAndWait } = await import
 const { createDathostServer, deleteDueDathostServers, getDathostServerStatus } = await import('../src/services/dathost.js');
 const { claimServer, releaseServer } = await import('../src/services/serverreservation.js');
 const { sendSeriesResultEvent, sendVetoCompleteEmbed, updateSchedule, updateScoreboard, announceNewMatch } = await import('../src/services/discord.js');
+const { default: updateChallonge, mark_challonge_match_underway: markUnderway } = await import('../src/services/challonge.js');
 const { default: Utils } = await import('../src/utility/utils.js');
 
 const MOCK_STEAM_ID = '76561198025644194';
@@ -295,12 +296,12 @@ describe('Challonge keys', () => {
     await setKeys(A);
     expect((await call()).status).toEqual(429);
     expect(await saved()).toEqual([A]);
-    // Another error does not use the spare keys.
+    // Another error does not use the spare keys: the second request is the one to API v1.
     await setKeys(A, B);
     status = { [A]: 404 };
     used = [];
     expect((await call()).status).toEqual(404);
-    expect(used).toEqual([A]);
+    expect(used).toEqual([A, A]);
   });
 
   it('Passes over a spare key without access to the tournament.', async () => {
@@ -510,6 +511,95 @@ describe('Discord channels of a season', () => {
     await db.query("DELETE FROM season WHERE id = ?", [id]);
     await db.query("UPDATE season SET is_challonge = 0, challonge_url = NULL WHERE id = ?", [seasonId]);
     await setSettings({ "challonge.apiKey": "" });
+  });
+});
+
+describe('Challonge tournaments of someone else', () => {
+  const realFetch = globalThis.fetch;
+  let calls, isAdmin, seasonOf;
+  const participants = [{ id: 11, name: "One", group_player_ids: [91] }, { id: 12, name: null, display_name: "Two", group_player_ids: [92] }];
+  const matches = [
+    { id: 501, state: "open", round: 1, player1_id: 12, player2_id: 11, scores_csv: "", group_id: null, identifier: "A" },
+    { id: 502, state: "complete", round: 1, player1_id: 91, player2_id: 92, winner_id: 92, scores_csv: "5-13,10-13", group_id: 7, identifier: "B" }
+  ];
+  const v1 = {
+    "GET shared/participants/11": { participant: participants[0] },
+    "GET shared/participants/12": { participant: participants[1] },
+    "GET shared": { tournament: { id: 1, name: "Shared", start_at: "2027-02-01T10:00:00Z" } },
+    "GET shared/participants": participants.map((participant) => ({ participant })),
+    "GET shared/matches": matches.map((match) => ({ match })),
+    "GET shared/matches/501": { match: matches[0] },
+    "GET shared/matches/502": { match: matches[1] }
+  };
+
+  beforeAll(async () => {
+    globalThis.fetch = async (url, options = {}) => {
+      const target = new URL(url);
+      if (target.hostname !== "api.challonge.com") return realFetch(url, options);
+      const [, version, path] = target.pathname.match(/^\/(v[\d.]+)\/tournaments\/(.+)\.json$/);
+      const route = `${options.method ?? "GET"} ${path}`;
+      calls.push([version, route, options.body && version === "v1" ? JSON.parse(options.body) : undefined].filter(Boolean));
+      if (version === "v2.1") return new Response("{}", { status: path.startsWith("mine") && !path.includes("matches/") ? 200 : 404 });
+      if (!route.startsWith("GET")) return new Response("{}", { status: isAdmin ? 200 : 401 });
+      return new Response(JSON.stringify(v1[route] ?? {}), { status: v1[route] ? 200 : 404 });
+    };
+    await setSettings({ "challonge.apiKey": "key-aaaa-0001", "challonge.apiKeys": "[]" });
+    await loginAs(1, 1);
+    seasonOf = await insert("season", { user_id: userId, name: "Shared", start_date: new Date(), is_challonge: 1, challonge_url: "shared" });
+    await db.query("UPDATE team SET challonge_team_id = ? WHERE id = ?", [11, teamIds[0]]);
+    await db.query("UPDATE team SET challonge_team_id = ? WHERE id = ?", [12, teamIds[1]]);
+  });
+  beforeEach(() => { calls = []; isAdmin = true; });
+  afterAll(async () => {
+    globalThis.fetch = realFetch;
+    await db.query("DELETE FROM season WHERE id = ?", [seasonOf]);
+    await db.query("UPDATE team SET challonge_team_id = NULL WHERE id IN (?)", [teamIds]);
+    await setSettings({ "challonge.apiKey": "" });
+  });
+
+  it('Are added, and read with API v1 afterwards.', async () => {
+    const add = (challonge_slug) => request.post(`/seasons/${seasonOf}/challonge/tournaments`).send({ challonge_slug });
+    expect((await add("nothing").expect(400)).body.message).toContain("introuvable (HTTP 404)");
+    calls = [];
+    const { body } = await add("shared").expect(200);
+    expect([body.name, body.message.includes("admin")]).toEqual(["Shared", true]);
+    expect(calls.map((c) => c[0])).toEqual(["v2.1", "v1", "v1"]);
+    calls = [];
+    const list = (await request.get(`/seasons/${seasonOf}/challonge/matches`).expect(200)).body.matches;
+    expect(calls.every((c) => c[0] === "v1")).toBe(true);
+    expect(list.map((m) => [m.id, m.player1.name, m.player2.name, m.player1.local_team.id, m.winner_id, m.group_id]))
+      .toEqual([[501, "Two", "One", teamIds[1], null, null], [502, "One", "Two", teamIds[0], 12, "7"]]);
+    expect(list[1].score_in_sets).toEqual([[5, 13], [10, 13]]);
+    const prefill = (await request.get(`/seasons/${seasonOf}/challonge/matches/502/prefill`).expect(200)).body;
+    expect([prefill.team1.id, prefill.team2.id]).toEqual([teamIds[0], teamIds[1]]);
+  });
+
+  it('Receive the scores in the order of their players, and the end of the matches.', async () => {
+    const id = await insert("`match`", { user_id: userId, team1_id: teamIds[0], team2_id: teamIds[1], season_id: seasonOf, max_maps: 1, title: "x", skip_veto: 1, challonge_id: 501, api_key: "k" });
+    const map = await insert("map_stats", { match_id: id, map_number: 0, map_name: "de_nuke", team1_score: 13, team2_score: 5, start_time: new Date() });
+    const update = (winner) => updateChallonge(id, seasonOf, teamIds[0], teamIds[1], 1, winner);
+    await markUnderway(id, seasonOf);
+    await update(null);
+    expect(calls).toEqual([["v1", "POST shared/matches/501/mark_as_underway"], ["v1", "PUT shared/matches/501", { match: { scores_csv: "5-13" } }]]);
+    calls = [];
+    await update("team1");
+    expect(calls[0]).toEqual(["v1", "PUT shared/matches/501", { match: { scores_csv: "5-13", winner_id: 11 } }]);
+    // Group stage: the winner has another ID there.
+    calls = [];
+    await db.query("UPDATE `match` SET challonge_id = 502 WHERE id = ?", [id]);
+    await update("team1");
+    expect(calls[0]).toEqual(["v1", "PUT shared/matches/502", { match: { scores_csv: "13-5", winner_id: 91 } }]);
+    // Not an admin.
+    isAdmin = false;
+    await update(null);
+    await db.query("DELETE FROM map_stats WHERE id = ?", [map]);
+    await db.query("DELETE FROM `match` WHERE id = ?", [id]);
+  });
+
+  it('Are not looked for when only a match is missing.', async () => {
+    const { challongeFetch, CHALLONGE_V2_BASE } = await import('../src/utility/challongeV2.js');
+    for (let i = 0; i < 2; i++) expect((await challongeFetch(`${CHALLONGE_V2_BASE}/tournaments/mine/matches/1.json`)).status).toBe(404);
+    expect(calls).toEqual([["v2.1", "GET mine/matches/1"], ["v2.1", "GET mine"], ["v2.1", "GET mine/matches/1"]]);
   });
 });
 
