@@ -523,7 +523,7 @@ export class QueueService {
       }
       const teamInsert = await db.query(
         "INSERT INTO team (user_id, name, flag, logo, tag, public_team) VALUES ?",
-        [[[ownerUserId, t.name, null, null, null, 0]]]
+        [[[ownerUserId, t.name, null, null, null, 1]]]
       );
       const insertedTeamId = (teamInsert as any).insertId || null;
       if (insertedTeamId) {
@@ -779,7 +779,7 @@ export class QueueService {
       }
       const teamInsert = await db.query(
         "INSERT INTO team (user_id, name, flag, logo, tag, public_team) VALUES ?",
-        [[[ownerUserId, t.name, null, null, null, 0]]]
+        [[[ownerUserId, t.name, null, null, null, 1]]]
       );
       const insertedTeamId = (teamInsert as any).insertId || null;
       if (insertedTeamId) {

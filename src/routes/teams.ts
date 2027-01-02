@@ -28,6 +28,24 @@ import { TeamData } from "../types/teams/TeamData.js";
 import { AuthData } from "../types/teams/AuthData.js";
 import { importParticipants } from "../services/teamimport.js";
 
+/** Steam64 IDs of the players. All are checked before anything is saved: a wrong one would never be recognized in game. */
+async function readPlayers(auths: Record<string, AuthData> | null | undefined): Promise<[string, AuthData][]> {
+  const players: [string, AuthData][] = [];
+  for (const [given, player] of Object.entries(auths ?? {})) {
+    let steamId: string | undefined;
+    try {
+      steamId = await Utils.getSteamPID(given.trim());
+    } catch (err) {
+      console.error(err);
+    }
+    if (!/^7656119\d{10}$/.test(steamId ?? "")) {
+      throw new Error(`Steam account not found: ${given}`);
+    }
+    players.push([steamId!, player ?? {}]);
+  }
+  return players;
+}
+
 /**
  * @swagger
  *
@@ -403,10 +421,16 @@ router.post("/", Utils.ensureAuthenticated, async (req, res) => {
   let flag: string = req.body[0].flag;
   let logo: string = req.body[0].logo_file;
   let logoName: string | null = null;
-  let auths: Array<AuthData> = req.body[0].auth_name;
+  let auths: Record<string, AuthData> = req.body[0].auth_name;
+  let players: [string, AuthData][];
   let tag: string = req.body[0].tag;
-  let public_team: number = req.body[0].public_team;
   let teamID: number | null = null;
+  try {
+    players = await readPlayers(auths);
+  } catch (err) {
+    res.status(400).json({ message: (err as Error).message });
+    return;
+  }
   if (logo) {
     // Validate image size (max 2MB base64 ≈ 2.7M chars)
     if (logo.length > 2_700_000) {
@@ -451,7 +475,7 @@ router.post("/", Utils.ensureAuthenticated, async (req, res) => {
       flag: flag,
       logo: logoName,
       tag: tag,
-      public_team: public_team,
+      public_team: 1,
     },
   ];
   let sql: string =
@@ -475,17 +499,8 @@ router.post("/", Utils.ensureAuthenticated, async (req, res) => {
     }
     sql =
       "INSERT INTO team_auth_names (team_id, auth, name, captain, coach) VALUES (?, ?, ?, ?, ?)";
-    for (let key in auths) {
-      let isCaptain: number = auths[key].captain == null ? 0 : auths[key].captain;
-      let isCoach: number = auths[key].coach == null ? 0 : auths[key].coach;
-      let usersSteamId: string = await Utils.getSteamPID(key);
-      await db.query(sql, [
-        teamID,
-        usersSteamId,
-        auths[key].name,
-        isCaptain,
-        isCoach
-      ]);
+    for (const [steamId, player] of players) {
+      await db.query(sql, [teamID, steamId, player.name, player.captain ?? 0, player.coach ?? 0]);
     }
     res.json({ message: "Team successfully inserted.", id: teamID });
   } catch (err) {
@@ -499,7 +514,7 @@ router.post("/", Utils.ensureAuthenticated, async (req, res) => {
  *
  * /teams:
  *   put:
- *     description: Creates a new team to use.
+ *     description: Updates a team and its players. For its owner and the admins; only the owner and the super admins change its owner.
  *     produces:
  *       - application/json
  *     requestBody:
@@ -536,14 +551,21 @@ router.put("/", Utils.ensureAuthenticated, async (req, res) => {
   if (checkUser[0] == null) {
     res.status(404).json({ message: "Team does not exist." });
     return;
-  } else if (
-    req.user &&
-    checkUser[0].user_id != req.user.id &&
-    !Utils.superAdminCheck(req.user)
-  ) {
+  }
+  const isOwner: boolean = checkUser[0].user_id == req.user!.id || Utils.superAdminCheck(req.user!);
+  const newOwner: number | undefined = req.body[0].user_id;
+  // The admins edit every team, but do not give it to someone else.
+  if (!isOwner && (!Utils.adminCheck(req.user!) || (newOwner != null && newOwner != checkUser[0].user_id))) {
     res
       .status(403)
       .json({ message: "User is not authorized to perform action." });
+    return;
+  }
+  let players: [string, AuthData][];
+  try {
+    players = await readPlayers(req.body[0].auth_name);
+  } catch (err) {
+    res.status(400).json({ message: (err as Error).message });
     return;
   }
   let teamID: number = req.body[0].id;
@@ -551,17 +573,14 @@ router.put("/", Utils.ensureAuthenticated, async (req, res) => {
   let teamFlag: string = req.body[0].flag;
   let teamLogo: string = req.body[0].logo_file;
   let logoName: string | null = null;
-  let teamAuths: Array<AuthData> = req.body[0].auth_name;
   let teamTag: string = req.body[0].tag;
-  let publicTeam: number = req.body[0].public_team;
-  let userId: number = req.body[0].user_id;
   let updateTeam: TeamData = {
-    user_id: userId,
+    user_id: newOwner,
     name: teamName,
     flag: teamFlag,
     logo: logoName,
     tag: teamTag,
-    public_team: publicTeam,
+    public_team: 1,
     id: teamID,
     ...(req.body[0].challonge_team_id !== undefined && { challonge_team_id: req.body[0].challonge_team_id }),
   };
@@ -616,19 +635,10 @@ router.put("/", Utils.ensureAuthenticated, async (req, res) => {
     await db.query(sql, [updateTeam, teamID]);
     sql =
       "UPDATE team_auth_names SET name = ?, captain = ?, coach = ? WHERE auth = ? AND team_id = ?";
-    for (let key in teamAuths) {
-      let isCaptain: number =
-        teamAuths[key].captain == null ? 0 : teamAuths[key].captain;
-      let isCoach: number =
-        teamAuths[key].coach == null ? 0 : teamAuths[key].coach;
-      let usersSteamId: string = await Utils.getSteamPID(key);
-      let updateTeamAuth: RowDataPacket[] = await db.query(sql, [
-        teamAuths[key].name,
-        isCaptain,
-        isCoach,
-        usersSteamId,
-        teamID
-      ]);
+    for (const [steamId, player] of players) {
+      const isCaptain: number = player.captain ?? 0;
+      const isCoach: number = player.coach ?? 0;
+      let updateTeamAuth: RowDataPacket[] = await db.query(sql, [player.name, isCaptain, isCoach, steamId, teamID]);
       //@ts-ignore
       if (updateTeamAuth.affectedRows < 1) {
         // Insert a new auth if it doesn't exist. Technically "updating a team".
@@ -636,8 +646,8 @@ router.put("/", Utils.ensureAuthenticated, async (req, res) => {
           "INSERT INTO team_auth_names (team_id, auth, name, captain, coach) VALUES (?, ?, ?, ?, ?)";
         await db.query(insertSql, [
           teamID,
-          usersSteamId,
-          teamAuths[key].name,
+          steamId,
+          player.name,
           isCaptain,
           isCoach
         ]);
@@ -699,7 +709,9 @@ router.delete("/", Utils.ensureAuthenticated, async (req, res) => {
   } else if (
     req.user &&
     checkUser[0].user_id != req.user.id &&
-    !Utils.superAdminCheck(req.user)
+    !Utils.superAdminCheck(req.user) &&
+    // The admins remove players from every team, but do not delete it.
+    !(Utils.adminCheck(req.user) && req.body[0].steam_id != null)
   ) {
     res
       .status(403)
@@ -974,7 +986,7 @@ router.post("/challonge", Utils.ensureAuthenticated, async (req, res) => {
     if (!participants.length) {
       throw new Error("No teams found for the provided tournament.");
     }
-    await importParticipants(req.user!.id, participants.map((item: any) => parseV2Participant(item)), true);
+    await importParticipants(req.user!.id, participants.map((item: any) => parseV2Participant(item)));
     res.json({
       message: "Challonge teams imported successfully!"
     });

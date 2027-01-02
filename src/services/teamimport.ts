@@ -13,13 +13,11 @@ export interface ImportedParticipant {
  * importing a tournament again does not duplicate its teams.
  * @param {number} userId - The owner of the new teams.
  * @param {ImportedParticipant[]} participants - The participants of the tournament.
- * @param {boolean} publicTeam - Whether the new teams are public.
  * @returns The number of teams created.
  */
 export async function importParticipants(
   userId: number,
-  participants: ImportedParticipant[],
-  publicTeam: boolean
+  participants: ImportedParticipant[]
 ): Promise<number> {
   if (!participants.length) return 0;
   const existing: RowDataPacket[] = await db.query(
@@ -32,7 +30,7 @@ export async function importParticipants(
     if (known.has(String(participant.id))) continue;
     known.add(String(participant.id));
     const name: string = participant.name.substring(0, 40);
-    newTeams.push([userId, name, name, participant.id, publicTeam ? 1 : 0]);
+    newTeams.push([userId, name, name, participant.id, 1]);
   }
   if (newTeams.length) {
     await db.query(

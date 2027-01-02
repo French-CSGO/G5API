@@ -49,7 +49,7 @@ const { setSettings, getSetting } = await import('../src/services/settings.js');
 const { getShutdownDelay, importPanelFromSettings, startAndWait } = await import('../src/services/pterodactyl.js');
 const { createDathostServer, deleteDueDathostServers, getDathostServerStatus } = await import('../src/services/dathost.js');
 const { claimServer, releaseServer } = await import('../src/services/serverreservation.js');
-const { sendSeriesResultEvent, updateSchedule, updateScoreboard, announceNewMatch } = await import('../src/services/discord.js');
+const { sendSeriesResultEvent, sendVetoCompleteEmbed, updateSchedule, updateScoreboard, announceNewMatch } = await import('../src/services/discord.js');
 const { default: Utils } = await import('../src/utility/utils.js');
 
 const MOCK_STEAM_ID = '76561198025644194';
@@ -395,9 +395,9 @@ describe('Discord channels of a season', () => {
     for (const live of ["http://localhost/", "https://discord.com.evil.test/api/webhooks/123456789012345678/a", "42", `${HOOK}a/../../x`]) {
       expect((await put({ live }).expect(400)).body.field).toBe("live");
     }
-    await put({ announce: `${HOOK}announce`, results: HOOK.replace("discord", "discordapp") + "results", live: "" }).expect(200);
+    await put({ announce: `${HOOK}announce`, veto: `${HOOK}veto`, results: HOOK.replace("discord", "discordapp") + "results", live: "" }).expect(200);
     expect((await request.get(`/seasons/${seasonId}/discord`).expect(200)).body)
-      .toEqual({ announce: `${HOOK}announce`, schedule: null, live: null, results: `${HOOK}results`, enabled: true });
+      .toEqual({ announce: `${HOOK}announce`, veto: `${HOOK}veto`, schedule: null, live: null, results: `${HOOK}results`, enabled: true });
     expect(JSON.stringify((await request.get(`/seasons/${seasonId}`)).body)).not.toContain("webhooks");
     await request.get("/seasons/999999/discord").expect(404);
     await loginAs(0, 0);
@@ -412,6 +412,11 @@ describe('Discord channels of a season', () => {
     expect(sent.map((s) => s.url)).toEqual([`${HOOK}announce`, `${HOOK}results`]);
     expect(sent[0].body.content).toContain("@everyone");
     expect(sent[0].body.allowed_mentions).toEqual({ parse: [] });
+    // The vetoes have a channel of their own.
+    await insert("veto", { match_id: matchId, team_name: "A", map: "de_nuke", pick_or_veto: "pick" });
+    sent.length = 0;
+    await sendVetoCompleteEmbed(matchId);
+    expect(sent.map((s) => s.url)).toEqual([`${HOOK}veto`]);
     await request.post(`/seasons/${seasonId}/discord/test`).send({ channel: `${HOOK}announce` }).expect(200);
     status = 404;
     await request.post(`/seasons/${seasonId}/discord/test`).send({ channel: `${HOOK}announce` }).expect(502);

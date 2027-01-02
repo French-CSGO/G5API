@@ -56,6 +56,50 @@ describe("API keys", () => {
   });
 });
 
+describe("Teams", () => {
+  const STEAM = "76561198025644210";
+  let otherTeam;
+  const players = (id) => db.query("SELECT auth, name FROM team_auth_names WHERE team_id = ?", [id]);
+  const team = async (id) => (await db.query("SELECT user_id, name, public_team FROM team WHERE id = ?", [id]))[0];
+
+  beforeAll(async () => {
+    otherTeam = (await db.query("INSERT INTO team SET ?", [{ user_id: superAdminId, name: "Other", tag: "O" }])).insertId;
+  });
+  it("Should let an admin edit the team of someone else and its players.", async () => {
+    await loginAs(1, 0);
+    await request.put('/teams').send([{ id: otherTeam, auth_name: { [STEAM]: { name: "First" } } }]).expect(200);
+    await request.put('/teams').send([{ id: otherTeam, name: "Edited", auth_name: { [STEAM]: { name: "Second" } } }]).expect(200);
+    expect(await players(otherTeam)).toEqual([{ auth: STEAM, name: "Second" }]);
+    expect(await team(otherTeam)).toEqual({ user_id: superAdminId, name: "Edited", public_team: 1 });
+    await request.delete('/teams').send([{ team_id: otherTeam, steam_id: STEAM }]).expect(200);
+    expect(await players(otherTeam)).toEqual([]);
+  });
+  it("Should not let an admin take or delete the team of someone else.", async () => {
+    await request.put('/teams').send([{ id: otherTeam, user_id: mockId }]).expect(403);
+    await request.delete('/teams').send([{ team_id: otherTeam }]).expect(403);
+    expect((await team(otherTeam)).user_id).toEqual(superAdminId);
+  });
+  it("Should save nothing when a Steam ID is wrong.", async () => {
+    const body = { name: "Half", auth_name: { [STEAM]: { name: "Good" }, "STEAM_bad": { name: "Bad" } } };
+    const res = await request.put('/teams').send([{ id: otherTeam, ...body }]).expect(400);
+    expect(res.body.message).toMatch(/STEAM_bad/);
+    await request.post('/teams').send([body]).expect(400);
+    expect(await players(otherTeam)).toEqual([]);
+    expect(await db.query("SELECT id FROM team WHERE name = 'Half'")).toEqual([]);
+  });
+  it("Should keep every team public.", async () => {
+    const created = await request.post('/teams').send([{ name: "Private?", tag: "P", public_team: 0 }]).expect(200);
+    expect((await team(created.body.id)).public_team).toEqual(1);
+    await request.put('/teams').send([{ id: created.body.id, public_team: 0 }]).expect(200);
+    expect((await team(created.body.id)).public_team).toEqual(1);
+  });
+  it("Should not let a player edit the team of someone else.", async () => {
+    await loginAs(0, 0);
+    await request.put('/teams').send([{ id: otherTeam, auth_name: { [STEAM]: { name: "X" } } }]).expect(403);
+    await request.delete('/teams').send([{ team_id: otherTeam, steam_id: STEAM }]).expect(403);
+  });
+});
+
 describe("User roles", () => {
   it("Should not let an admin make themselves super admin.", async () => {
     await loginAs(1, 0);

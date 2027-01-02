@@ -738,7 +738,7 @@ router.post("/challonge", Utils.ensureAuthenticated, async (req, res, next) => {
         if (partResp.ok) {
           const partBody: any = await partResp.json();
           const participants: any[] = Array.isArray(partBody?.data) ? partBody.data : [];
-          await importParticipants(req.user!.id, participants.map((item: any) => parseV2Participant(item)), true);
+          await importParticipants(req.user!.id, participants.map((item: any) => parseV2Participant(item)));
         }
       }
 
@@ -825,7 +825,7 @@ async function handleToornamentImport(tournamentId: string, userId: number, reqB
     }
   }
 
-  const importedCount: number = await importParticipants(userId, allParticipants, false);
+  const importedCount: number = await importParticipants(userId, allParticipants);
   console.log(`${importedCount}/${allParticipants.length} participants importés.`);
 }
   
@@ -2216,11 +2216,11 @@ const checkDiscordAccess = async (req: Request, res: Response, next: NextFunctio
  *
  * /seasons/:season_id/discord:
  *   get:
- *     description: Discord channels of the season (announce, schedule, live, results). Admins only.
+ *     description: Discord channels of the season (announce, veto, schedule, live, results). Admins only.
  *     tags: [seasons]
  *     responses:
  *       200:
- *         description: "{ announce, schedule, live, results, enabled }"
+ *         description: "{ announce, veto, schedule, live, results, enabled }"
  *   put:
  *     description: >
  *       Sets the Discord channels of the season, used in addition to the global ones. Each is the ID of a channel, the URL of a
@@ -2234,10 +2234,10 @@ const checkDiscordAccess = async (req: Request, res: Response, next: NextFunctio
 router.get("/:season_id/discord", Utils.ensureAuthenticated, checkDiscordAccess, async (req, res) => {
   try {
     const rows: RowDataPacket[] = await db.query(
-      "SELECT announce, schedule, live, results FROM season_discord WHERE season_id = ?",
+      "SELECT announce, veto, schedule, live, results FROM season_discord WHERE season_id = ?",
       [req.params.season_id]
     );
-    res.json({ announce: null, schedule: null, live: null, results: null, ...rows[0], enabled: getSettingBool("discord.enabled") });
+    res.json({ announce: null, veto: null, schedule: null, live: null, results: null, ...rows[0], enabled: getSettingBool("discord.enabled") });
   } catch (err) {
     console.error(err);
     res.status(500).json({ message: (err as Error).toString() });

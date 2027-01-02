@@ -135,7 +135,7 @@ async function callWebhook(url: string, method: "POST" | "PATCH", body: object):
 // ─── Channels of the seasons ──────────────────────────────────────────────────
 
 /** What a season can announce in channels of its own, in addition to the global ones. */
-export const SEASON_CHANNELS = ["announce", "schedule", "live", "results"] as const;
+export const SEASON_CHANNELS = ["announce", "veto", "schedule", "live", "results"] as const;
 export type SeasonChannel = (typeof SEASON_CHANNELS)[number];
 
 /** Reads a channel: the ID of one the bot can write in, or the URL of a webhook. Null when empty.
@@ -908,7 +908,7 @@ export async function sendVetoCompleteEmbed(matchId: number): Promise<void> {
       .setTimestamp();
 
     await sendEmbedToTargets(
-      await withSeasonChannel(getChannelsOrDefault("discord.channels.veto"), matchId, "announce"),
+      await withSeasonChannel(getChannelsOrDefault("discord.channels.veto"), matchId, "veto"),
       embed
     );
   } catch (err) {
