@@ -23,7 +23,7 @@ import { ToornamentParticipant } from "../types/toornament/ToornamentParticipant
 import { ToornamentMatch } from "../types/toornament/ToornamentMatch.js";
 
 import { getSetting, getSettingBool } from "../services/settings.js";
-import { parseChannel, SEASON_CHANNELS, sendSeasonTest, updateScoreboard } from "../services/discord.js";
+import { parseChannel, SEASON_CHANNELS, sendSeasonTest, updateSchedule, updateScoreboard } from "../services/discord.js";
 import { importParticipants } from "../services/teamimport.js";
 import {
   API_URL as TOORNAMENT_URL,
@@ -2216,11 +2216,11 @@ const checkDiscordAccess = async (req: Request, res: Response, next: NextFunctio
  *
  * /seasons/:season_id/discord:
  *   get:
- *     description: Discord channels of the season (announce, live, results). Admins only.
+ *     description: Discord channels of the season (announce, schedule, live, results). Admins only.
  *     tags: [seasons]
  *     responses:
  *       200:
- *         description: "{ announce, live, results, enabled }"
+ *         description: "{ announce, schedule, live, results, enabled }"
  *   put:
  *     description: >
  *       Sets the Discord channels of the season, used in addition to the global ones. Each is the ID of a channel, the URL of a
@@ -2234,10 +2234,10 @@ const checkDiscordAccess = async (req: Request, res: Response, next: NextFunctio
 router.get("/:season_id/discord", Utils.ensureAuthenticated, checkDiscordAccess, async (req, res) => {
   try {
     const rows: RowDataPacket[] = await db.query(
-      "SELECT announce, live, results FROM season_discord WHERE season_id = ?",
+      "SELECT announce, schedule, live, results FROM season_discord WHERE season_id = ?",
       [req.params.season_id]
     );
-    res.json({ announce: null, live: null, results: null, ...rows[0], enabled: getSettingBool("discord.enabled") });
+    res.json({ announce: null, schedule: null, live: null, results: null, ...rows[0], enabled: getSettingBool("discord.enabled") });
   } catch (err) {
     console.error(err);
     res.status(500).json({ message: (err as Error).toString() });
@@ -2260,6 +2260,7 @@ router.put("/:season_id/discord", Utils.ensureAuthenticated, checkDiscordAccess,
       channels
     ]);
     updateScoreboard();
+    updateSchedule();
     res.json({ message: "Saved." });
   } catch (err) {
     console.error(err);

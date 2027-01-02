@@ -5,7 +5,7 @@ import config from "config";
 import { RowDataPacket } from "mysql2/typings/mysql";
 import GlobalEmitter from "../utility/emitter.js";
 import { CHALLONGE_V2_BASE, challongeHeaders, challongeFetch, parseV2Match, parseV2Participant } from "../utility/challongeV2.js";
-import { maxMapsFromFormat } from "./toornament.js";
+import { listPendingMatches, maxMapsFromFormat } from "./toornament.js";
 
 let client: Client | null = null;
 
@@ -18,31 +18,34 @@ interface ChallongeBracketData {
   rawMatches: any[];
   participantMap: Map<number, string>;
 }
-const challongeBracketCache = new Map<string, { data: ChallongeBracketData; expiresAt: number }>();
+const challongeBracketCache = new Map<string, { data?: ChallongeBracketData; error?: Error; expiresAt: number }>();
 
 async function getChallongeBracketData(slug: string, headers: Record<string, string>): Promise<ChallongeBracketData> {
   const cached = challongeBracketCache.get(slug);
-  if (cached && cached.expiresAt > Date.now()) return cached.data;
+  if (cached && cached.expiresAt > Date.now()) {
+    // An error is kept too: asking again each minute would use up the requests of the key.
+    if (cached.error) throw cached.error;
+    return cached.data!;
+  }
 
-  const mRes = await challongeFetch(
-    `${CHALLONGE_V2_BASE}/tournaments/${slug}/matches.json?state=open&per_page=500`,
-    { headers }
-  ).catch(() => null);
-  const mData: any = mRes?.ok ? await mRes.json().catch(() => null) : null;
-  const rawMatches: any[] = Array.isArray(mData?.data) ? mData.data : (mData?.data ? [mData.data] : []);
-
+  const read = async (path: string): Promise<any[]> => {
+    const response = await challongeFetch(`${CHALLONGE_V2_BASE}/tournaments/${slug}/${path}`, { headers });
+    if (!response.ok) throw new Error(`Challonge: HTTP ${response.status}`);
+    const body: any = await response.json();
+    return Array.isArray(body?.data) ? body.data : (body?.data ? [body.data] : []);
+  };
   const participantMap = new Map<number, string>();
-  const pRes = await challongeFetch(
-    `${CHALLONGE_V2_BASE}/tournaments/${slug}/participants.json?per_page=500`,
-    { headers }
-  ).catch(() => null);
-  if (pRes?.ok) {
-    const pData: any = await pRes.json().catch(() => null);
-    const rawParts: any[] = Array.isArray(pData?.data) ? pData.data : [];
-    for (const p of rawParts) {
+  let rawMatches: any[];
+  try {
+    rawMatches = await read("matches.json?state=open&per_page=500");
+    // Nothing to name without a match: one request less.
+    for (const p of rawMatches.length ? await read("participants.json?per_page=500") : []) {
       const part = parseV2Participant(p);
       participantMap.set(part.id, part.display_name);
     }
+  } catch (err) {
+    challongeBracketCache.set(slug, { error: err as Error, expiresAt: Date.now() + CHALLONGE_CACHE_TTL_MS });
+    throw err;
   }
 
   const data: ChallongeBracketData = { rawMatches, participantMap };
@@ -132,7 +135,7 @@ async function callWebhook(url: string, method: "POST" | "PATCH", body: object):
 // ─── Channels of the seasons ──────────────────────────────────────────────────
 
 /** What a season can announce in channels of its own, in addition to the global ones. */
-export const SEASON_CHANNELS = ["announce", "live", "results"] as const;
+export const SEASON_CHANNELS = ["announce", "schedule", "live", "results"] as const;
 export type SeasonChannel = (typeof SEASON_CHANNELS)[number];
 
 /** Reads a channel: the ID of one the bot can write in, or the URL of a webhook. Null when empty.
@@ -195,38 +198,13 @@ async function saveMsgId(type: "scoreboard" | "schedule", channelId: string, msg
   await setSetting(`discord.msgid.${type}.${channelId}`, msgId);
 }
 
-// ─── Toornament token ─────────────────────────────────────────────────────────
-
-async function getToornamentToken(): Promise<string | null> {
-  try {
-    const clientId: string = getSetting("toornament.clientId");
-    const clientSecret: string = getSetting("toornament.clientSecret");
-    const apiKey: string = getSetting("toornament.apiKey");
-    if (!clientId || !clientSecret || !apiKey ||
-        clientId === "toornament_client_id_go_here") return null;
-    const tokenResponse = await fetch("https://api.toornament.com/oauth/v2/token", {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        grant_type: "client_credentials",
-        client_id: clientId,
-        client_secret: clientSecret,
-        scope: "organizer:admin organizer:view organizer:result organizer:participant"
-      })
-    });
-    const tokenData = await tokenResponse.json() as { access_token?: string };
-    return tokenData.access_token || null;
-  } catch {
-    return null;
-  }
-}
-
-// ─── Init ─────────────────────────────────────────────────────────────────────
-
 export async function initDiscord(): Promise<void> {
   // The webhooks of the seasons work without the bot.
   GlobalEmitter.on("matchUpdate", updateScoreboard);
   GlobalEmitter.on("mapStatUpdate", updateScoreboard);
+  GlobalEmitter.on("matchUpdate", updateSchedule);
+  updateSchedule();
+  setInterval(updateSchedule, 60 * 1000);
   if (!isDiscordEnabled()) return;
   try {
     const token: string = getSetting("discord.token");
@@ -268,7 +246,6 @@ export async function initDiscord(): Promise<void> {
 
       updateScoreboard();
       updateSchedule();
-      setInterval(updateSchedule, 60 * 1000);
       checkStalledMatches();
       setInterval(checkStalledMatches, 60 * 1000);
     });
@@ -290,6 +267,8 @@ export async function initDiscord(): Promise<void> {
       if (!interaction.isChatInputCommand()) return;
       if (interaction.commandName === "refresh-schedule") {
         await interaction.deferReply({ ephemeral: true });
+        // Sent again even without a change: a message may have been deleted.
+        seasonSchedules.clear();
         await updateSchedule();
         await interaction.editReply("✅ Schedule rafraîchi.");
       }
@@ -378,8 +357,6 @@ export async function initDiscord(): Promise<void> {
     });
 
     await client.login(token);
-
-    GlobalEmitter.on("matchUpdate", updateSchedule);
   } catch (err) {
     console.error("Discord init failed:", (err as Error).message);
   }
@@ -580,233 +557,227 @@ export async function updateScoreboard(): Promise<void> {
 
 // ─── Match à Lancer (Schedule) ────────────────────────────────────────────────
 
-export async function updateSchedule(): Promise<void> {
-  const channelIds = getChannels("discord.channels.schedule");
-  if (!client?.isReady() || !channelIds.length) return;
-  try {
-    const token = await getToornamentToken();
-    const apiKey: string = getSetting("toornament.apiKey");
+/** Matches that can be started in a Toornament season. Empty when there is none. */
+async function buildToornamentSchedule(season: RowDataPacket): Promise<string> {
+  const matches: any[] = await listPendingMatches((season.challonge_url as string).replace(/^t:/, ""));
+  if (!matches.length) return "";
 
-    const seasons: RowDataPacket[] = await db.query(
-      "SELECT id, name, challonge_url FROM season WHERE challonge_url LIKE 't:%'",
-      []
+  const challongeIds = matches.flatMap((m: any) =>
+    m.opponents.map((o: any) => o.participant?.id).filter(Boolean)
+  );
+  const teamByChallongeId = new Map<string, any>();
+  if (challongeIds.length > 0) {
+    const localTeams: RowDataPacket[] = await db.query(
+      `SELECT id, name, challonge_team_id FROM team WHERE challonge_team_id IN (${challongeIds.map(() => "?").join(",")})`,
+      challongeIds
     );
-
-    let content = "";
-
-    if (token && apiKey && seasons.length > 0) {
-      for (const season of seasons) {
-        const tournamentId = (season.challonge_url as string).replace(/^t:/, "");
-
-        let matches: any[] = [];
-        let rangeStart = 0;
-        let hasMore = true;
-        while (hasMore) {
-          const response = await fetch(
-            `https://api.toornament.com/organizer/v2/matches?tournament_ids=${tournamentId}&statuses=pending&sort=structure`,
-            {
-              headers: {
-                "Authorization": `Bearer ${token}`,
-                "x-api-key": apiKey,
-                "Range": `matches=${rangeStart}-${rangeStart + 99}`
-              }
-            }
-          );
-          const page = await response.json() as any[];
-          if (!Array.isArray(page) || !page.length) break;
-          matches = matches.concat(page);
-          const contentRange = response.headers.get("Content-Range");
-          if (contentRange) {
-            const total = parseInt(contentRange.split("/")[1]);
-            hasMore = matches.length < total;
-            rangeStart += 100;
-          } else {
-            hasMore = false;
-          }
-        }
-        if (!matches.length) continue;
-
-        const challongeIds = matches.flatMap((m: any) =>
-          m.opponents.map((o: any) => o.participant?.id).filter(Boolean)
-        );
-        const teamByChallongeId = new Map<string, any>();
-        if (challongeIds.length > 0) {
-          const localTeams: RowDataPacket[] = await db.query(
-            `SELECT id, name, challonge_team_id FROM team WHERE challonge_team_id IN (${challongeIds.map(() => "?").join(",")})`,
-            challongeIds
-          );
-          for (const t of localTeams) teamByChallongeId.set(String(t.challonge_team_id), t);
-        }
-
-        const firstRoundByGroup = new Map<string, string>();
-        const toShow: any[] = [];
-        for (const match of matches) {
-          const groupId: string = match.group_id || "none";
-          const roundId: string = match.round_id || "none";
-          if (!firstRoundByGroup.has(groupId)) firstRoundByGroup.set(groupId, roundId);
-          if (roundId !== firstRoundByGroup.get(groupId)) continue;
-
-          const opp1 = match.opponents[0];
-          const opp2 = match.opponents[1];
-          const team1 = opp1?.participant
-            ? (teamByChallongeId.get(String(opp1.participant.id)) ?? { name: opp1.participant.name })
-            : null;
-          const team2 = opp2?.participant
-            ? (teamByChallongeId.get(String(opp2.participant.id)) ?? { name: opp2.participant.name })
-            : null;
-          if (team1 && team2) toShow.push({ match, team1, team2 });
-        }
-
-        if (!toShow.length) continue;
-
-        const roundFormatRows: RowDataPacket[] = await db.query(
-          "SELECT round_id, max_maps FROM season_round_format WHERE season_id = ?",
-          [season.id]
-        );
-        const roundFormats = new Map<string, number>(roundFormatRows.map((r: any) => [String(r.round_id), r.max_maps]));
-
-        content += `**${season.name}**\n`;
-        for (const { match, team1, team2 } of toShow) {
-          const scheduled = match.scheduled_datetime
-            ? new Date(match.scheduled_datetime).toLocaleString("fr-FR", { timeZone: "Europe/Paris", hour: "2-digit", minute: "2-digit", day: "2-digit", month: "2-digit" })
-            : null;
-          const maxMaps = maxMapsFromFormat(match.settings?.format) ?? roundFormats.get(String(match.round_id)) ?? null;
-          content += `• **${team1.name}** vs **${team2.name}**`;
-          if (maxMaps) content += ` — \`BO${maxMaps}\``;
-          if (scheduled) content += ` — match prévu pour le \`${scheduled}\``;
-          content += `\n`;
-        }
-        content += `\n`;
-      }
-    }
-
-    // Challonge seasons
-    const challongeApiKey: string = getSetting("challonge.apiKey");
-    const frontendUrl: string = getSetting("discord.frontendUrl")?.replace(/\/$/, "") ?? "";
-    if (challongeApiKey) {
-      const challongeSeasons: RowDataPacket[] = await db.query(
-        "SELECT s.id, s.name FROM season s WHERE s.is_challonge = 1 AND (s.challonge_url IS NULL OR s.challonge_url NOT LIKE 't:%')",
-        []
-      );
-      for (const season of challongeSeasons) {
-        const brackets: RowDataPacket[] = await db.query(
-          "SELECT challonge_slug, label FROM season_challonge_tournament WHERE season_id = ? ORDER BY display_order ASC, id ASC",
-          [season.id]
-        );
-        if (!brackets.length) continue;
-
-        const existingChallongeIds: RowDataPacket[] = await db.query(
-          "SELECT challonge_id FROM `match` WHERE season_id = ? AND cancelled = 0 AND challonge_id IS NOT NULL",
-          [season.id]
-        );
-        const usedChallongeIds = new Set<number>(existingChallongeIds.map((r: any) => r.challonge_id));
-
-        const challongeRoundFormatRows: RowDataPacket[] = await db.query(
-          "SELECT challonge_slug, group_id, round, max_maps FROM season_challonge_round_format WHERE season_id = ?",
-          [season.id]
-        );
-        const challongeRoundFormats = new Map<string, number>(
-          challongeRoundFormatRows.map((r: any) => [`${r.challonge_slug}|${r.group_id}|${r.round}`, r.max_maps])
-        );
-
-        let seasonHeader = false;
-
-        for (const bracket of brackets) {
-          const slug = bracket.challonge_slug as string;
-          const label = (bracket.label as string) || slug;
-          const headers = challongeHeaders(challongeApiKey);
-
-          const { rawMatches, participantMap } = await getChallongeBracketData(slug, headers);
-          if (!rawMatches.length) continue;
-
-          const allBracketMatches = rawMatches
-            .map(m => parseV2Match(m))
-            .filter(m => m.player1_id && m.player2_id)
-            .sort((a, b) => (a.round - b.round) || ((a.suggested_play_order ?? 999) - (b.suggested_play_order ?? 999)));
-
-          const seenParticipants = new Set<number>();
-          for (const m of allBracketMatches) {
-            if (usedChallongeIds.has(m.id)) {
-              seenParticipants.add(m.player1_id!);
-              seenParticipants.add(m.player2_id!);
-            }
-          }
-
-          const bracketMatches = allBracketMatches.filter(m => !usedChallongeIds.has(m.id));
-          const toShow = bracketMatches.filter(m => {
-            if (seenParticipants.has(m.player1_id!) || seenParticipants.has(m.player2_id!)) return false;
-            seenParticipants.add(m.player1_id!);
-            seenParticipants.add(m.player2_id!);
-            return true;
-          });
-
-          if (!toShow.length) continue;
-
-          const bracketTabIndex = brackets.indexOf(bracket);
-
-          if (!seasonHeader) {
-            content += `**${season.name}**\n`;
-            seasonHeader = true;
-          }
-          content += `__${label}__\n`;
-          for (const m of toShow) {
-            const team1Name = participantMap.get(m.player1_id!) ?? `#${m.player1_id}`;
-            const team2Name = participantMap.get(m.player2_id!) ?? `#${m.player2_id}`;
-            const maxMaps = challongeRoundFormats.get(`${slug}|${m.group_id ?? "none"}|${m.round}`) ?? 1;
-            content += `• **${team1Name}** vs **${team2Name}** — Ronde ${m.round} — \`BO${maxMaps}\``;
-            if (m.scheduled_time) {
-              const scheduled = new Date(m.scheduled_time).toLocaleString("fr-FR", {
-                timeZone: "Europe/Paris", hour: "2-digit", minute: "2-digit",
-                day: "2-digit", month: "2-digit"
-              });
-              content += ` — \`${scheduled}\``;
-            }
-            if (frontendUrl) {
-              const params = new URLSearchParams({ match: String(m.id) });
-              if (bracketTabIndex > 0) params.set("tab", String(bracketTabIndex));
-              content += ` [creer](${frontendUrl}/season/${season.id}/challonge?${params.toString()})`;
-            }
-            content += `\n`;
-          }
-          content += `\n`;
-        }
-      }
-    }
-
-    if (!content.trim()) content = "🟡 Aucun match disponible actuellement.";
-
-    for (const channelId of channelIds) {
-      try {
-        const ch = await client.channels.fetch(channelId) as TextChannel;
-        const existing = getMsgId("schedule", channelId);
-        let newId: string;
-        if (existing === "0") {
-          const msg = await ch.send(content);
-          newId = msg.id;
-        } else {
-          try {
-            const msg = await ch.messages.fetch(existing);
-            await msg.edit(content);
-            newId = existing;
-          } catch (fetchErr: any) {
-            if (fetchErr?.code === 10008) {
-              // Message deleted — send a new one
-              const msg = await ch.send(content);
-              newId = msg.id;
-            } else {
-              // Transient error (network, DNS...) — keep existing ID, skip update
-              newId = existing;
-            }
-          }
-        }
-        if (newId !== existing) await saveMsgId("schedule", channelId, newId);
-      } catch (err) {
-        console.error(`Discord updateSchedule [${channelId}]:`, (err as Error).message);
-      }
-    }
-  } catch (err) {
-    console.error("Discord updateSchedule error:", (err as Error).message);
+    for (const t of localTeams) teamByChallongeId.set(String(t.challonge_team_id), t);
   }
+
+  const firstRoundByGroup = new Map<string, string>();
+  const toShow: any[] = [];
+  for (const match of matches) {
+    const groupId: string = match.group_id || "none";
+    const roundId: string = match.round_id || "none";
+    if (!firstRoundByGroup.has(groupId)) firstRoundByGroup.set(groupId, roundId);
+    if (roundId !== firstRoundByGroup.get(groupId)) continue;
+
+    const opp1 = match.opponents[0];
+    const opp2 = match.opponents[1];
+    const team1 = opp1?.participant
+      ? (teamByChallongeId.get(String(opp1.participant.id)) ?? { name: opp1.participant.name })
+      : null;
+    const team2 = opp2?.participant
+      ? (teamByChallongeId.get(String(opp2.participant.id)) ?? { name: opp2.participant.name })
+      : null;
+    if (team1 && team2) toShow.push({ match, team1, team2 });
+  }
+
+  if (!toShow.length) return "";
+
+  const roundFormatRows: RowDataPacket[] = await db.query(
+    "SELECT round_id, max_maps FROM season_round_format WHERE season_id = ?",
+    [season.id]
+  );
+  const roundFormats = new Map<string, number>(roundFormatRows.map((r: any) => [String(r.round_id), r.max_maps]));
+
+  let content = `**${season.name}**\n`;
+  for (const { match, team1, team2 } of toShow) {
+    const scheduled = match.scheduled_datetime
+      ? new Date(match.scheduled_datetime).toLocaleString("fr-FR", { timeZone: "Europe/Paris", hour: "2-digit", minute: "2-digit", day: "2-digit", month: "2-digit" })
+      : null;
+    const maxMaps = maxMapsFromFormat(match.settings?.format) ?? roundFormats.get(String(match.round_id)) ?? null;
+    content += `• **${team1.name}** vs **${team2.name}**`;
+    if (maxMaps) content += ` — \`BO${maxMaps}\``;
+    if (scheduled) content += ` — match prévu pour le \`${scheduled}\``;
+    content += `\n`;
+  }
+  return `${content}\n`;
+}
+
+/** Matches that can be started in a Challonge season. Empty when there is none. */
+async function buildChallongeSchedule(season: RowDataPacket): Promise<string> {
+  const frontendUrl: string = getSetting("discord.frontendUrl")?.replace(/\/$/, "") ?? "";
+  const brackets: RowDataPacket[] = await db.query(
+    "SELECT challonge_slug, label FROM season_challonge_tournament WHERE season_id = ? ORDER BY display_order ASC, id ASC",
+    [season.id]
+  );
+  if (!brackets.length) return "";
+
+  const existingChallongeIds: RowDataPacket[] = await db.query(
+    "SELECT challonge_id FROM `match` WHERE season_id = ? AND cancelled = 0 AND challonge_id IS NOT NULL",
+    [season.id]
+  );
+  const usedChallongeIds = new Set<number>(existingChallongeIds.map((r: any) => r.challonge_id));
+
+  const challongeRoundFormatRows: RowDataPacket[] = await db.query(
+    "SELECT challonge_slug, group_id, round, max_maps FROM season_challonge_round_format WHERE season_id = ?",
+    [season.id]
+  );
+  const challongeRoundFormats = new Map<string, number>(
+    challongeRoundFormatRows.map((r: any) => [`${r.challonge_slug}|${r.group_id}|${r.round}`, r.max_maps])
+  );
+
+  let content = "";
+  let seasonHeader = false;
+
+  for (const bracket of brackets) {
+    const slug = bracket.challonge_slug as string;
+    const label = (bracket.label as string) || slug;
+    const headers = challongeHeaders(getSetting("challonge.apiKey"));
+
+    const { rawMatches, participantMap } = await getChallongeBracketData(slug, headers);
+    if (!rawMatches.length) continue;
+
+    const allBracketMatches = rawMatches
+      .map(m => parseV2Match(m))
+      .filter(m => m.player1_id && m.player2_id)
+      .sort((a, b) => (a.round - b.round) || ((a.suggested_play_order ?? 999) - (b.suggested_play_order ?? 999)));
+
+    const seenParticipants = new Set<number>();
+    for (const m of allBracketMatches) {
+      if (usedChallongeIds.has(m.id)) {
+        seenParticipants.add(m.player1_id!);
+        seenParticipants.add(m.player2_id!);
+      }
+    }
+
+    const bracketMatches = allBracketMatches.filter(m => !usedChallongeIds.has(m.id));
+    const toShow = bracketMatches.filter(m => {
+      if (seenParticipants.has(m.player1_id!) || seenParticipants.has(m.player2_id!)) return false;
+      seenParticipants.add(m.player1_id!);
+      seenParticipants.add(m.player2_id!);
+      return true;
+    });
+
+    if (!toShow.length) continue;
+
+    const bracketTabIndex = brackets.indexOf(bracket);
+
+    if (!seasonHeader) {
+      content += `**${season.name}**\n`;
+      seasonHeader = true;
+    }
+    content += `__${label}__\n`;
+    for (const m of toShow) {
+      const team1Name = participantMap.get(m.player1_id!) ?? `#${m.player1_id}`;
+      const team2Name = participantMap.get(m.player2_id!) ?? `#${m.player2_id}`;
+      const maxMaps = challongeRoundFormats.get(`${slug}|${m.group_id ?? "none"}|${m.round}`) ?? 1;
+      content += `• **${team1Name}** vs **${team2Name}** — Ronde ${m.round} — \`BO${maxMaps}\``;
+      if (m.scheduled_time) {
+        const scheduled = new Date(m.scheduled_time).toLocaleString("fr-FR", {
+          timeZone: "Europe/Paris", hour: "2-digit", minute: "2-digit",
+          day: "2-digit", month: "2-digit"
+        });
+        content += ` — \`${scheduled}\``;
+      }
+      if (frontendUrl) {
+        const params = new URLSearchParams({ match: String(m.id) });
+        if (bracketTabIndex > 0) params.set("tab", String(bracketTabIndex));
+        content += ` [creer](${frontendUrl}/season/${season.id}/challonge?${params.toString()})`;
+      }
+      content += `\n`;
+    }
+    content += `\n`;
+  }
+  return content;
+}
+
+/** Discord refuses the messages of more than 2000 characters: the last lines are left out. */
+function fitMessage(content: string): string {
+  if (content.length <= 2000) return content;
+  const cut = content.slice(0, 1990);
+  return `${cut.slice(0, cut.lastIndexOf("\n"))}\n…`;
+}
+
+const NO_SCHEDULE = "🟡 Aucun match disponible actuellement.";
+/** Last text shown for each season, not to send the same one again. */
+const seasonSchedules: Map<number, string> = new Map();
+
+async function publishSchedules(): Promise<void> {
+  const channelIds = client?.isReady() ? getChannels("discord.channels.schedule") : [];
+  const seasons: RowDataPacket[] = (await db.query(
+    "SELECT s.id, s.name, s.challonge_url, sd.schedule FROM season s LEFT JOIN season_discord sd ON sd.season_id = s.id " +
+      "WHERE s.is_challonge = 1 OR s.challonge_url LIKE 't:%' ORDER BY s.challonge_url LIKE 't:%' DESC, s.id"
+  )).map((season) => ({
+    ...season,
+    schedule: season.schedule && (isWebhook(season.schedule) || client?.isReady()) ? season.schedule : null
+  } as RowDataPacket));
+
+  let content = "";
+  for (const season of seasons) {
+    // Toornament and Challonge are only asked for what is shown.
+    if (!channelIds.length && !season.schedule) continue;
+    const isToornament: boolean = String(season.challonge_url ?? "").startsWith("t:");
+    if (!getSetting(isToornament ? "toornament.apiKey" : "challonge.apiKey")) continue;
+    try {
+      const text: string = await (isToornament ? buildToornamentSchedule(season) : buildChallongeSchedule(season));
+      content += text;
+      if (!season.schedule) continue;
+      const message: string = fitMessage(text.trim() || NO_SCHEDULE);
+      if (seasonSchedules.get(season.id) === season.schedule + message) continue;
+      const key = `discord.msgid.season.${season.id}.schedule`;
+      const existing: string = getSetting(key) || "0";
+      const newId: string = await publishMessage(season.schedule, existing, message);
+      if (newId !== existing) await setSetting(key, newId);
+      seasonSchedules.set(season.id, season.schedule + message);
+    } catch (err) {
+      // The message of the season stays as it is.
+      console.error(`Discord updateSchedule [season ${season.id}]:`, (err as Error).message);
+    }
+  }
+
+  for (const channelId of channelIds) {
+    try {
+      const existing = getMsgId("schedule", channelId);
+      const newId = await publishMessage(channelId, existing, fitMessage(content.trim() || NO_SCHEDULE));
+      if (newId !== existing) await saveMsgId("schedule", channelId, newId);
+    } catch (err) {
+      console.error(`Discord updateSchedule [${targetLabel(channelId)}]:`, (err as Error).message);
+    }
+  }
+}
+
+let scheduleUpdate: Promise<void> | null = null;
+let isScheduleStale = false;
+
+/** Updates the matches to start. One update at a time: two of them would each send a new message. */
+export async function updateSchedule(): Promise<void> {
+  if (!isDiscordEnabled()) return;
+  isScheduleStale = true;
+  scheduleUpdate ??= (async () => {
+    try {
+      while (isScheduleStale) {
+        isScheduleStale = false;
+        await publishSchedules();
+      }
+    } catch (err) {
+      console.error("Discord updateSchedule error:", (err as Error).message);
+    } finally {
+      scheduleUpdate = null;
+    }
+  })();
+  await scheduleUpdate;
 }
 
 // ─── Événements de match (default channel) ───────────────────────────────────

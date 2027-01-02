@@ -156,6 +156,15 @@ export async function listTournaments(): Promise<ToornamentTournament[]> {
   return listAll<ToornamentTournament>("/tournaments?sort=scheduled_desc", "tournaments", 50);
 }
 
+/** Matches of a tournament that are not started, in the order of the bracket. */
+export async function listPendingMatches(tournamentId: string): Promise<any[]> {
+  return listAll<any>(
+    `/matches?tournament_ids=${encodeURIComponent(tournamentId)}&statuses=pending&sort=structure`,
+    "matches",
+    100
+  );
+}
+
 /** Teams registered in a tournament. */
 export async function listParticipants(tournamentId: string): Promise<ToornamentParticipant[]> {
   return listAll<ToornamentParticipant>(

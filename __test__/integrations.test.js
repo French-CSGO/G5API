@@ -49,7 +49,7 @@ const { setSettings, getSetting } = await import('../src/services/settings.js');
 const { getShutdownDelay, importPanelFromSettings, startAndWait } = await import('../src/services/pterodactyl.js');
 const { createDathostServer, deleteDueDathostServers, getDathostServerStatus } = await import('../src/services/dathost.js');
 const { claimServer, releaseServer } = await import('../src/services/serverreservation.js');
-const { sendSeriesResultEvent, updateScoreboard, announceNewMatch } = await import('../src/services/discord.js');
+const { sendSeriesResultEvent, updateSchedule, updateScoreboard, announceNewMatch } = await import('../src/services/discord.js');
 const { default: Utils } = await import('../src/utility/utils.js');
 
 const MOCK_STEAM_ID = '76561198025644194';
@@ -370,10 +370,16 @@ describe('Pterodactyl', () => {
 
 describe('Discord channels of a season', () => {
   const sent = [];
+  const challonge = {};
   let status = 200;
   const realFetch = globalThis.fetch;
   beforeAll(async () => {
     globalThis.fetch = async (url, init) => {
+      if (String(url).startsWith(API)) return realFetch(url, init);
+      if (new URL(url).hostname === "api.challonge.com") {
+        const answer = challonge[new URL(url).pathname.split("/").pop()];
+        return new Response(JSON.stringify({ data: answer ?? [] }), { status: answer ? 200 : 500 });
+      }
       sent.push({ url, method: init.method, body: JSON.parse(init.body) });
       return new Response(JSON.stringify({ id: `m${sent.length}` }), { status });
     };
@@ -391,7 +397,7 @@ describe('Discord channels of a season', () => {
     }
     await put({ announce: `${HOOK}announce`, results: HOOK.replace("discord", "discordapp") + "results", live: "" }).expect(200);
     expect((await request.get(`/seasons/${seasonId}/discord`).expect(200)).body)
-      .toEqual({ announce: `${HOOK}announce`, live: null, results: `${HOOK}results`, enabled: true });
+      .toEqual({ announce: `${HOOK}announce`, schedule: null, live: null, results: `${HOOK}results`, enabled: true });
     expect(JSON.stringify((await request.get(`/seasons/${seasonId}`)).body)).not.toContain("webhooks");
     await request.get("/seasons/999999/discord").expect(404);
     await loginAs(0, 0);
@@ -429,6 +435,58 @@ describe('Discord channels of a season', () => {
     status = 200;
     await updateScoreboard();
     expect(sent[3]).toMatchObject({ method: "PATCH", url: `${HOOK}live/messages/m1` });
+  });
+
+  it('Keeps a message with the matches to start of the season.', async () => {
+    const pending = (id, a, b, round_id = "r1") => ({
+      id, group_id: "g", round_id, settings: { format: { type: "best_of", options: { nb_match_sets: 3 } } },
+      opponents: [a, b].map((name) => ({ participant: name ? { id: name.length + "9", name } : null }))
+    });
+    const list = "GET /toornament/organizer/v2/matches";
+    await setSettings({ "toornament.clientId": "x", "toornament.clientSecret": "x", "toornament.apiKey": "x" });
+    await db.query("UPDATE season SET is_challonge = 1, challonge_url = 't:88' WHERE id = ?", [seasonId]);
+    // Another season without a channel: it is neither asked nor shown.
+    const other = await insert("season", { user_id: userId, name: "Other", start_date: new Date(), is_challonge: 1, challonge_url: "t:89" });
+    answers[list] = [200, [pending("1", "Alpha", "Bravo!"), pending("2", "Charlie", null), pending("3", "Delta", "Echo", "r2")]];
+    await request.put(`/seasons/${seasonId}/discord`).send({ schedule: `${HOOK}next` }).expect(200);
+    expect((await request.get(`/seasons/${seasonId}/discord`).expect(200)).body.schedule).toEqual(`${HOOK}next`);
+    await until(() => sent.some((s) => s.url.includes("next")));
+    const first = sent.find((s) => s.url.includes("next"));
+    expect([first.method, first.url]).toEqual(["POST", `${HOOK}next?wait=true`]);
+    expect(first.body.content).toEqual("**Int season**\n• **Alpha** vs **Bravo!** — `BO3`");
+    const id = `m${sent.indexOf(first) + 1}`;
+    sent.length = 0;
+    await Promise.all([updateSchedule(), updateSchedule()]);
+    expect(sent).toEqual([]);
+    // Toornament does not answer: the message stays as it is.
+    answers[list] = [500, {}];
+    await updateSchedule();
+    expect(sent).toEqual([]);
+    answers[list] = [200, Array.from({ length: 80 }, (_, i) => pending(String(i), `Team number ${i}`, "Another team"))];
+    await updateSchedule();
+    expect(sent.map((s) => [s.method, s.url])).toEqual([["PATCH", `${HOOK}next/messages/${id}`]]);
+    expect(sent[0].body.content.length).toBeLessThanOrEqual(2000);
+    expect(sent[0].body.content.endsWith("`BO3`\n…")).toBe(true);
+    answers[list] = [200, []];
+    await updateSchedule();
+    expect(sent[1].body.content).toContain("Aucun match");
+    await db.query("DELETE FROM season WHERE id = ?", [other]);
+  });
+
+  it('Shows the matches of a Challonge season too.', async () => {
+    await setSettings({ "challonge.apiKey": "key-aaaa-0001" });
+    const id = await insert("season", { user_id: userId, name: "Chal", start_date: new Date(), is_challonge: 1, challonge_url: "chal" });
+    await insert("season_challonge_tournament", { season_id: id, challonge_slug: "chal", label: "Main", display_order: 0 });
+    await insert("season_discord", { season_id: id, schedule: `${HOOK}chal` });
+    challonge["matches.json"] = [{ id: "5", attributes: { state: "open", round: 1 }, relationships: { player1: { data: { id: "1" } }, player2: { data: { id: "2" } } } }];
+    challonge["participants.json"] = [{ id: "1", attributes: { name: "One" } }, { id: "2", attributes: { name: "Two" } }];
+    sent.length = 0;
+    await updateSchedule();
+    expect(sent.map((s) => s.url)).toEqual([`${HOOK}chal?wait=true`]);
+    expect(sent[0].body.content).toEqual("**Chal**\n__Main__\n• **One** vs **Two** — Ronde 1 — `BO1`");
+    await db.query("DELETE FROM season WHERE id = ?", [id]);
+    await db.query("UPDATE season SET is_challonge = 0, challonge_url = NULL WHERE id = ?", [seasonId]);
+    await setSettings({ "challonge.apiKey": "" });
   });
 });
 
