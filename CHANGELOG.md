@@ -7,7 +7,7 @@
 - **Cast** : `GET /matches/cast/stream` donne l'état de pause de chaque match en cours (`pause`), envoyé dès qu'une pause commence ou se termine
 - **Équipes** : toutes les équipes sont publiques (`public_team` toujours à 1, équipes existantes comprises)
 - **Discord** : salon des vetos d'une saison séparé de celui des matchs lancés (`veto` dans `/seasons/:id/discord`) ; le salon déjà réglé est repris pour les deux
-- **Discord** : salon des prochains matchs à lancer propre à une saison Toornament ou Challonge (`schedule` dans `/seasons/:id/discord`), tenu à jour dans un seul message. Une liste trop longue pour Discord est raccourcie au lieu d'être refusée. Avec un webhook, le bot n'est pas nécessaire
+- **Discord** : salon des prochains matchs à lancer propre à une saison Toornament ou Challonge (`schedule` dans `/seasons/:id/discord`), tenu à jour dans un seul message. Avec un webhook, le bot n'est pas nécessaire
 - **Challonge** : plusieurs clés API (`/settings/challonge/keys`, super admins). Quand la limite de la clé en cours est atteinte (erreur 429), la requête est relancée avec la suivante, et la clé épuisée est supprimée. Si aucune clé ne passe, aucune n'est supprimée
 - **TeamSpeak** : salons de toutes les équipes d'une saison (`GET /integrations/teamspeak/seasons/:id`), enregistrés en une fois (`PUT /integrations/teamspeak/teams`)
 - **Pause depuis le panel** : pause technique que seuls le panel ou un admin peuvent lever, hors quota des équipes (`matchzy_pause` de MatchZy 0.9.5) ; pause admin comme avant avec une version plus ancienne. Si le serveur refuse, la raison est donnée
@@ -35,6 +35,7 @@
 - **Démos** : l'ancien endpoint d'upload vérifie le nom de fichier enregistré avant d'écrire sur le disque
 
 ### Fixes
+- **Discord** : un salon réglé à la fois dans les paramètres globaux et dans une saison n'a plus deux messages (matchs à lancer, suivi) ; celui de la saison est supprimé. Une longue liste de matchs à lancer est affichée en entier, jusqu'à 6000 caractères
 - **Discord** : le message des matchs à lancer, comme celui du suivi, était renvoyé à chaque mise à jour quand son salon global est un webhook. Il est maintenant modifié, même si le bot ne peut pas lire l'historique du salon
 - **Équipes** : un admin peut modifier toutes les équipes et leurs joueurs, même celles d'un autre (refusé avant). Changer le propriétaire ou supprimer l'équipe reste réservé au propriétaire et aux super admins
 - **Équipes** : un identifiant Steam introuvable est refusé (`400`) sans rien enregistrer

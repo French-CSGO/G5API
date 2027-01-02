@@ -120,12 +120,12 @@ function normalizeWebhookUrl(url: string): string {
 /** A webhook may notify everyone: the name of a team must not. */
 const NO_MENTIONS = { allowed_mentions: { parse: [] } };
 
-async function callWebhook(url: string, method: "POST" | "PATCH", body: object): Promise<any> {
+async function callWebhook(url: string, method: "POST" | "PATCH" | "DELETE", body?: object): Promise<any> {
   const safeUrl = normalizeWebhookUrl(url);
   const response = await fetch(safeUrl, {
     method,
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
+    body: body && JSON.stringify(body),
   });
   // The URL holds the token of the webhook: it stays out of the message.
   if (!response.ok) throw Object.assign(new Error(`webhook: HTTP ${response.status}`), { status: response.status });
@@ -477,16 +477,49 @@ async function buildScoreboard(seasonId?: number): Promise<string> {
   return content.slice(0, 2000);
 }
 
+/** Discord refuses the texts of more than 2000 characters: a longer one goes in embeds, up to 6000 characters in all.
+ * The lines after that are left out. */
+function toMessage(text: string): { content: string; embeds: { description: string }[] } {
+  if (text.length <= 2000) return { content: text, embeds: [] };
+  const embeds: { description: string }[] = [{ description: "" }];
+  let total = 0;
+  for (const line of text.split("\n")) {
+    if (total + line.length > 5990) {
+      embeds[embeds.length - 1].description += "…";
+      break;
+    }
+    if (embeds[embeds.length - 1].description.length + line.length > 4090) embeds.push({ description: "" });
+    embeds[embeds.length - 1].description += `${line}\n`;
+    total += line.length + 1;
+  }
+  return { content: "", embeds };
+}
+
+/** Deletes the message of a season whose channel is also a global one: the global message shows its matches already. */
+async function removeMessage(target: string, key: string): Promise<void> {
+  const existing: string = getSetting(key);
+  if (!existing) return;
+  try {
+    if (isWebhook(target)) await callWebhook(`${target}/messages/${existing}`, "DELETE");
+    else await ((await client!.channels.fetch(target)) as TextChannel).messages.delete(existing);
+  } catch (err: any) {
+    // Deleted already, or in the channel the season had before.
+    if (err?.code !== 10008 && err?.code !== 50005 && err?.status !== 404) throw err;
+  }
+  await setSettingsCached({ [key]: "" });
+}
+
 /** Edits the message of a channel, or sends a new one if it was deleted. Its ID is kept in the setting `key`. */
-async function publishMessage(target: string, key: string, content: string): Promise<void> {
+async function publishMessage(target: string, key: string, text: string): Promise<void> {
+  const message = toMessage(text);
   const webhook: boolean = isWebhook(target);
   const channel = webhook ? null : ((await client!.channels.fetch(target)) as TextChannel);
   const existing: string = getSetting(key) || "0";
   if (existing !== "0") {
     try {
-      if (webhook) await callWebhook(`${target}/messages/${existing}`, "PATCH", { content, ...NO_MENTIONS });
+      if (webhook) await callWebhook(`${target}/messages/${existing}`, "PATCH", { ...message, ...NO_MENTIONS });
       // Not read first: the bot may not be allowed to read the history of the channel.
-      else await channel!.messages.edit(existing, content);
+      else await channel!.messages.edit(existing, message);
       return;
     } catch (err: any) {
       // Transient error (network, DNS...): the message is kept for the next update.
@@ -495,8 +528,8 @@ async function publishMessage(target: string, key: string, content: string): Pro
     }
   }
   const sent: { id: string } = webhook
-    ? await callWebhook(`${target}?wait=true`, "POST", { content, ...NO_MENTIONS })
-    : await channel!.send(content);
+    ? await callWebhook(`${target}?wait=true`, "POST", { ...message, ...NO_MENTIONS })
+    : await channel!.send(message);
   // Known at once, even if the database does not answer: the next update must not send another one.
   await setSettingsCached({ [key]: sent.id });
 }
@@ -523,6 +556,11 @@ async function publishScoreboards(): Promise<void> {
   for (const { season_id: seasonId, live } of seasons) {
     if (!isWebhook(live) && !client?.isReady()) continue;
     try {
+      if (channelIds.includes(live)) {
+        await removeMessage(live, `discord.msgid.season.${seasonId}`);
+        seasonScoreboards.delete(seasonId);
+        continue;
+      }
       const content = await buildScoreboard(seasonId);
       if (seasonScoreboards.get(seasonId) === live + content) continue;
       await publishMessage(live, `discord.msgid.season.${seasonId}`, content);
@@ -703,13 +741,6 @@ async function buildChallongeSchedule(season: RowDataPacket): Promise<string> {
   return content;
 }
 
-/** Discord refuses the messages of more than 2000 characters: the last lines are left out. */
-function fitMessage(content: string): string {
-  if (content.length <= 2000) return content;
-  const cut = content.slice(0, 1990);
-  return `${cut.slice(0, cut.lastIndexOf("\n"))}\n…`;
-}
-
 const NO_SCHEDULE = "🟡 Aucun match disponible actuellement.";
 /** Last text shown for each season, not to send the same one again. */
 const seasonSchedules: Map<number, string> = new Map();
@@ -734,7 +765,12 @@ async function publishSchedules(): Promise<void> {
       const text: string = await (isToornament ? buildToornamentSchedule(season) : buildChallongeSchedule(season));
       content += text;
       if (!season.schedule) continue;
-      const message: string = fitMessage(text.trim() || NO_SCHEDULE);
+      if (channelIds.includes(season.schedule)) {
+        await removeMessage(season.schedule, `discord.msgid.season.${season.id}.schedule`);
+        seasonSchedules.delete(season.id);
+        continue;
+      }
+      const message: string = text.trim() || NO_SCHEDULE;
       if (seasonSchedules.get(season.id) === season.schedule + message) continue;
       await publishMessage(season.schedule, `discord.msgid.season.${season.id}.schedule`, message);
       seasonSchedules.set(season.id, season.schedule + message);
@@ -746,7 +782,7 @@ async function publishSchedules(): Promise<void> {
 
   for (const channelId of channelIds) {
     try {
-      await publishMessage(channelId, msgIdKey("schedule", channelId), fitMessage(content.trim() || NO_SCHEDULE));
+      await publishMessage(channelId, msgIdKey("schedule", channelId), content.trim() || NO_SCHEDULE);
     } catch (err) {
       console.error(`Discord updateSchedule [${targetLabel(channelId)}]:`, (err as Error).message);
     }
