@@ -738,7 +738,7 @@ router.post("/challonge", Utils.ensureAuthenticated, async (req, res, next) => {
         if (partResp.ok) {
           const partBody: any = await partResp.json();
           const participants: any[] = Array.isArray(partBody?.data) ? partBody.data : [];
-          await importParticipants(req.user!.id, participants.map((item: any) => parseV2Participant(item)), true);
+          await importParticipants(req.user!.id, participants.map((item: any) => parseV2Participant(item)));
         }
       }
 
@@ -825,7 +825,7 @@ async function handleToornamentImport(tournamentId: string, userId: number, reqB
     }
   }
 
-  const importedCount: number = await importParticipants(userId, allParticipants, false);
+  const importedCount: number = await importParticipants(userId, allParticipants);
   console.log(`${importedCount}/${allParticipants.length} participants importés.`);
 }
   

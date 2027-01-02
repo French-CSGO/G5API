@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Features
+- **Équipes** : toutes les équipes sont publiques (`public_team` toujours à 1, équipes existantes comprises)
 - **Discord** : salon des vetos d'une saison séparé de celui des matchs lancés (`veto` dans `/seasons/:id/discord`) ; le salon déjà réglé est repris pour les deux
 - **Discord** : salon des prochains matchs à lancer propre à une saison Toornament ou Challonge (`schedule` dans `/seasons/:id/discord`), tenu à jour dans un seul message. Une liste trop longue pour Discord est raccourcie au lieu d'être refusée. Avec un webhook, le bot n'est pas nécessaire
 - **Challonge** : plusieurs clés API (`/settings/challonge/keys`, super admins). Quand la limite de la clé en cours est atteinte (erreur 429), la requête est relancée avec la suivante, et la clé épuisée est supprimée. Si aucune clé ne passe, aucune n'est supprimée
@@ -32,6 +33,8 @@
 - **Démos** : l'ancien endpoint d'upload vérifie le nom de fichier enregistré avant d'écrire sur le disque
 
 ### Fixes
+- **Équipes** : un admin peut modifier toutes les équipes et leurs joueurs, même celles d'un autre (refusé avant). Changer le propriétaire ou supprimer l'équipe reste réservé au propriétaire et aux super admins
+- **Équipes** : un identifiant Steam introuvable est refusé (`400`) sans rien enregistrer
 - **Toornament** : importer un tournoi introuvable ne crée plus une saison vide ; un tournoi sans date ne commence plus en 1970
 - **Toornament** : une rencontre dont le match a été annulé peut être recréée
 - **Dépendances** : `mysql2` 3.27
