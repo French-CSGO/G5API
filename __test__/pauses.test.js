@@ -1,3 +1,4 @@
+import http from 'http';
 import { agent } from 'supertest';
 import app from '../app.js';
 import { db } from '../src/services/db.js';
@@ -55,6 +56,45 @@ describe("Pauses", () => {
     await send({ event: "game_paused", team: "none", pause_type: "admin", side: "Admin" });
     expect(await pauseOf(matchId)).toMatchObject({ paused: true, type: "admin", team: null });
     await send({ event: "game_unpaused", team: "none", pause_type: "admin", side: "Admin" });
+  });
+  it("Should send each pause to the cast page at once.", async () => {
+    const server = app.listen(0);
+    try {
+      const login = await agent(server).get('/auth/steam/return').expect(302);
+      const options = {
+        port: server.address().port,
+        path: '/matches/cast/stream',
+        headers: { Cookie: login.headers['set-cookie'].map((cookie) => cookie.split(";")[0]).join("; ") }
+      };
+      const states = await new Promise((resolve, reject) => {
+        const seen = [];
+        const pauseEvents = ["game_paused", "game_unpaused"];
+        const stream = http.get(options, (res) => {
+          let text = "";
+          res.setEncoding("utf8");
+          res.on("error", () => {});
+          res.on("data", (chunk) => {
+            text += chunk;
+            let end;
+            while ((end = text.indexOf("\n\n")) >= 0) {
+              const data = JSON.parse(text.slice(text.indexOf("data: ") + 6, end));
+              text = text.slice(end + 2);
+              seen.push(data.activeMatches.find((m) => m.id === matchId).pause);
+              const event = pauseEvents.shift();
+              if (event) send({ event, team: "team1", pause_type: "tech", side: "CT" }).catch(reject);
+              else resolve(seen);
+            }
+          });
+        });
+        stream.on("error", reject);
+      });
+      expect(states[0]).toMatchObject({ paused: false });
+      expect(states[1]).toMatchObject({ paused: true, type: "technical", team: "team1", team_name: "Pause A" });
+      expect(states[2]).toMatchObject({ paused: false, since: null });
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
   });
   it("Should record the tactical timeouts used.", async () => {
     await send({ event: "tactical_timeouts", tactical_timeouts: count(0, 1) });

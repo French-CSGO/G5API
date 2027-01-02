@@ -30,7 +30,7 @@ import { AccessMessage } from "../../types/mapstats/AccessMessage.js";
 import { startAndWait } from "../../services/pterodactyl.js";
 import { createVetoSession } from "../../services/prevetoservice.js";
 import ConnectedPlayersService from "../../services/connectedplayers.js";
-import { getPauseStates } from "../../services/matchpause.js";
+import { getPauseStates, PauseState } from "../../services/matchpause.js";
 import {
   deleteFinishedMatch,
   isLinkedToToornament,
@@ -755,13 +755,15 @@ router.get("/cast/stream", Utils.ensureAuthenticated, async (req, res) => {
           ORDER BY m.id DESC, ms.map_number ASC
           LIMIT 50`;
 
-        const [events, activeRows, vetoRows, finishedRows]: [RowDataPacket[], RowDataPacket[], RowDataPacket[], RowDataPacket[]] =
+        const [events, activeRows, vetoRows, finishedRows, pauses]: [RowDataPacket[], RowDataPacket[], RowDataPacket[], RowDataPacket[], PauseState[]] =
           await Promise.all([
             db.query(eventSql),
             db.query(activeMatchSql),
             db.query(activeVetoSql),
-            db.query(finishedMatchSql)
+            db.query(finishedMatchSql),
+            getPauseStates()
           ]);
+        const pauseByMatch: Map<number, PauseState> = new Map(pauses.map((pause) => [pause.match_id, pause]));
 
         // Build veto map list per match (ordered picks/deciders)
         const vetoByMatch: { [key: number]: string[] } = {};
@@ -824,7 +826,10 @@ router.get("/cast/stream", Utils.ensureAuthenticated, async (req, res) => {
 
         const data = {
           events: events.map((e) => Object.assign({}, e)),
-          activeMatches: groupMatchMaps(activeRows.map((r) => Object.assign({}, r)), true),
+          activeMatches: groupMatchMaps(activeRows.map((r) => Object.assign({}, r)), true).map((match: any) => ({
+            ...match,
+            pause: pauseByMatch.get(match.id) ?? null
+          })),
           finishedMatches: groupMatchMaps(finishedRows.map((r) => Object.assign({}, r)))
         };
 

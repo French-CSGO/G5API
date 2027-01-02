@@ -8,6 +8,7 @@
 
 import { RowDataPacket } from "mysql2";
 import { db } from "./db.js";
+import GlobalEmitter from "../utility/emitter.js";
 
 export type PauseType = "tactical" | "technical" | "admin" | "backup";
 
@@ -143,7 +144,11 @@ export async function recordTacticalTimeouts(matchId: number | string, value: un
 
 /** A map went live: a pause left over from before (e.g. a map change while paused) is over. */
 export async function clearPause(matchId: number | string): Promise<void> {
-  await db.query("UPDATE match_pause SET paused = 0, paused_at = NULL WHERE match_id = ? AND paused = 1", [matchId]);
+  const cleared: any = await db.query(
+    "UPDATE match_pause SET paused = 0, paused_at = NULL WHERE match_id = ? AND paused = 1",
+    [matchId]
+  );
+  if (cleared.affectedRows) GlobalEmitter.emit("matchUpdate");
 }
 
 /**
