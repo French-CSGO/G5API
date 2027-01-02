@@ -1,6 +1,6 @@
 import { Client, GatewayIntentBits, TextChannel, REST, Routes, SlashCommandBuilder, EmbedBuilder } from "discord.js";
 import { db } from "./db.js";
-import { getSetting, setSetting } from "./settings.js";
+import { getSetting, setSetting, setSettingsCached } from "./settings.js";
 import config from "config";
 import { RowDataPacket } from "mysql2/typings/mysql";
 import GlobalEmitter from "../utility/emitter.js";
@@ -190,12 +190,10 @@ async function sendEmbedToTargets(targets: string[], embed: EmbedBuilder, conten
 
 // ─── Message ID persistence (DB) ─────────────────────────────────────────────
 
-function getMsgId(type: "scoreboard" | "schedule", channelId: string): string {
-  return getSetting(`discord.msgid.${type}.${channelId}`) || "0";
-}
-
-async function saveMsgId(type: "scoreboard" | "schedule", channelId: string, msgId: string): Promise<void> {
-  await setSetting(`discord.msgid.${type}.${channelId}`, msgId);
+/** Setting holding the ID of a message. A webhook is named by its ID: its whole URL is too long
+ * for the key, and holds a token. */
+function msgIdKey(type: "scoreboard" | "schedule", target: string): string {
+  return `discord.msgid.${type}.${isWebhook(target) ? target.slice(WEBHOOK_PREFIX.length).split("/")[0] : target}`;
 }
 
 export async function initDiscord(): Promise<void> {
@@ -479,37 +477,42 @@ async function buildScoreboard(seasonId?: number): Promise<string> {
   return content.slice(0, 2000);
 }
 
-/** Edits the message of a channel, or sends a new one if it was deleted. Returns its ID. */
-async function publishMessage(target: string, existing: string, content: string): Promise<string> {
-  const webhook = isWebhook(target);
+/** Edits the message of a channel, or sends a new one if it was deleted. Its ID is kept in the setting `key`. */
+async function publishMessage(target: string, key: string, content: string): Promise<void> {
+  const webhook: boolean = isWebhook(target);
   const channel = webhook ? null : ((await client!.channels.fetch(target)) as TextChannel);
+  const existing: string = getSetting(key) || "0";
   if (existing !== "0") {
     try {
       if (webhook) await callWebhook(`${target}/messages/${existing}`, "PATCH", { content, ...NO_MENTIONS });
-      else await (await channel!.messages.fetch(existing)).edit(content);
-      return existing;
+      // Not read first: the bot may not be allowed to read the history of the channel.
+      else await channel!.messages.edit(existing, content);
+      return;
     } catch (err: any) {
       // Transient error (network, DNS...): the message is kept for the next update.
-      if (err?.code !== 10008 && err?.status !== 404) throw err;
+      // 10008: deleted. 50005: sent by someone else, such as the webhook used before the bot.
+      if (err?.code !== 10008 && err?.code !== 50005 && err?.status !== 404) throw err;
     }
   }
-  return webhook ? (await callWebhook(`${target}?wait=true`, "POST", { content, ...NO_MENTIONS })).id : (await channel!.send(content)).id;
+  const sent: { id: string } = webhook
+    ? await callWebhook(`${target}?wait=true`, "POST", { content, ...NO_MENTIONS })
+    : await channel!.send(content);
+  // Known at once, even if the database does not answer: the next update must not send another one.
+  await setSettingsCached({ [key]: sent.id });
 }
 
 /** Last text shown for each season, not to send the same one again. */
 const seasonScoreboards: Map<number, string> = new Map();
 
 async function publishScoreboards(): Promise<void> {
-  const channelIds = client?.isReady() ? getChannels("discord.channels.scoreboard") : [];
+  const channelIds: string[] = getChannels("discord.channels.scoreboard").filter((target) => isWebhook(target) || client?.isReady());
   if (channelIds.length) {
     const content = await buildScoreboard();
     for (const channelId of channelIds) {
       try {
-        const existing = getMsgId("scoreboard", channelId);
-        const newId = await publishMessage(channelId, existing, content);
-        if (newId !== existing) await saveMsgId("scoreboard", channelId, newId);
+        await publishMessage(channelId, msgIdKey("scoreboard", channelId), content);
       } catch (err) {
-        console.error(`Discord updateScoreboard [${channelId}]:`, (err as Error).message);
+        console.error(`Discord updateScoreboard [${targetLabel(channelId)}]:`, (err as Error).message);
       }
     }
   }
@@ -522,10 +525,7 @@ async function publishScoreboards(): Promise<void> {
     try {
       const content = await buildScoreboard(seasonId);
       if (seasonScoreboards.get(seasonId) === live + content) continue;
-      const key = `discord.msgid.season.${seasonId}`;
-      const existing = getSetting(key) || "0";
-      const newId = await publishMessage(live, existing, content);
-      if (newId !== existing) await setSetting(key, newId);
+      await publishMessage(live, `discord.msgid.season.${seasonId}`, content);
       seasonScoreboards.set(seasonId, live + content);
     } catch (err) {
       console.error(`Discord updateScoreboard [season ${seasonId}]:`, (err as Error).message);
@@ -715,7 +715,7 @@ const NO_SCHEDULE = "🟡 Aucun match disponible actuellement.";
 const seasonSchedules: Map<number, string> = new Map();
 
 async function publishSchedules(): Promise<void> {
-  const channelIds = client?.isReady() ? getChannels("discord.channels.schedule") : [];
+  const channelIds: string[] = getChannels("discord.channels.schedule").filter((target) => isWebhook(target) || client?.isReady());
   const seasons: RowDataPacket[] = (await db.query(
     "SELECT s.id, s.name, s.challonge_url, sd.schedule FROM season s LEFT JOIN season_discord sd ON sd.season_id = s.id " +
       "WHERE s.is_challonge = 1 OR s.challonge_url LIKE 't:%' ORDER BY s.challonge_url LIKE 't:%' DESC, s.id"
@@ -736,10 +736,7 @@ async function publishSchedules(): Promise<void> {
       if (!season.schedule) continue;
       const message: string = fitMessage(text.trim() || NO_SCHEDULE);
       if (seasonSchedules.get(season.id) === season.schedule + message) continue;
-      const key = `discord.msgid.season.${season.id}.schedule`;
-      const existing: string = getSetting(key) || "0";
-      const newId: string = await publishMessage(season.schedule, existing, message);
-      if (newId !== existing) await setSetting(key, newId);
+      await publishMessage(season.schedule, `discord.msgid.season.${season.id}.schedule`, message);
       seasonSchedules.set(season.id, season.schedule + message);
     } catch (err) {
       // The message of the season stays as it is.
@@ -749,9 +746,7 @@ async function publishSchedules(): Promise<void> {
 
   for (const channelId of channelIds) {
     try {
-      const existing = getMsgId("schedule", channelId);
-      const newId = await publishMessage(channelId, existing, fitMessage(content.trim() || NO_SCHEDULE));
-      if (newId !== existing) await saveMsgId("schedule", channelId, newId);
+      await publishMessage(channelId, msgIdKey("schedule", channelId), fitMessage(content.trim() || NO_SCHEDULE));
     } catch (err) {
       console.error(`Discord updateSchedule [${targetLabel(channelId)}]:`, (err as Error).message);
     }
