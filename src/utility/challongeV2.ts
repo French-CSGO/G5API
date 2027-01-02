@@ -6,11 +6,12 @@
 
 export const CHALLONGE_V2_BASE = "https://api.challonge.com/v2.1";
 
-import { fetchWithChallongeKeys } from "../services/challongekeys.js";
+import { fetchChallonge } from "./challongeV1.js";
 
-/** Fetch for Challonge. The key of the request is replaced by the one in use, or by a spare one once its limit is reached. */
+/** Fetch for Challonge. The key of the request is replaced by the one in use, or by a spare one once its limit is reached.
+ * A tournament the account is only an admin of is read with API v1, and answered as v2.1 does. */
 export async function challongeFetch(url: string, options?: RequestInit): Promise<Response> {
-  return fetchWithChallongeKeys(url, options);
+  return fetchChallonge(url, options);
 }
 
 /** Returns the required headers for every Challonge v2.1 request (API key auth). */
