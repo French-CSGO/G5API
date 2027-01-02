@@ -381,7 +381,7 @@ describe('Discord channels of a season', () => {
         const answer = challonge[new URL(url).pathname.split("/").pop()];
         return new Response(JSON.stringify({ data: answer ?? [] }), { status: answer ? 200 : 500 });
       }
-      sent.push({ url, method: init.method, body: JSON.parse(init.body) });
+      sent.push({ url, method: init.method, body: JSON.parse(init.body ?? "null") });
       return new Response(JSON.stringify({ id: `m${sent.length}` }), { status });
     };
     await setSettings({ "discord.enabled": "true" });
@@ -468,14 +468,31 @@ describe('Discord channels of a season', () => {
     answers[list] = [500, {}];
     await updateSchedule();
     expect(sent).toEqual([]);
-    answers[list] = [200, Array.from({ length: 80 }, (_, i) => pending(String(i), `Team number ${i}`, "Another team"))];
+    answers[list] = [200, Array.from({ length: 100 }, (_, i) => pending(String(i), `Team number ${i}`, "Another team"))];
     await updateSchedule();
     expect(sent.map((s) => [s.method, s.url])).toEqual([["PATCH", `${HOOK}next/messages/${id}`]]);
-    expect(sent[0].body.content.length).toBeLessThanOrEqual(2000);
-    expect(sent[0].body.content.endsWith("`BO3`\n…")).toBe(true);
+    // Too long for a text.
+    const long = sent[0].body;
+    const lines = long.embeds.map((e) => e.description).join("");
+    expect([long.content, long.embeds.length, lines.match(/^•/gm).length]).toEqual(["", 2, 100]);
+    expect(Math.max(...long.embeds.map((e) => e.description.length))).toBeLessThanOrEqual(4096);
+    answers[list] = [200, Array.from({ length: 200 }, (_, i) => pending(String(i), `Team number ${i}`, "Another team"))];
+    await updateSchedule();
+    const longest = sent[1].body.embeds.map((e) => e.description).join("");
+    expect([longest.length <= 6000, longest.endsWith("`BO3`\n…")]).toEqual([true, true]);
     answers[list] = [200, []];
     await updateSchedule();
-    expect(sent[1].body.content).toContain("Aucun match");
+    expect(sent[2].body).toMatchObject({ content: expect.stringContaining("Aucun match"), embeds: [] });
+    // The same channel as the global one: a single message is kept there.
+    sent.length = 0;
+    await setSettings({ "discord.channels.schedule": JSON.stringify([`${HOOK}next`]) });
+    await updateSchedule();
+    await updateSchedule();
+    expect(sent.map((s) => [s.method, s.url])).toEqual([
+      ["DELETE", `${HOOK}next/messages/${id}`], ["POST", `${HOOK}next?wait=true`], ["PATCH", `${HOOK}next/messages/m2`]
+    ]);
+    await setSettings({ "discord.channels.schedule": "[]", "discord.msgid.schedule.123456789012345678": "" });
+    await db.query("UPDATE season_discord SET schedule = NULL WHERE season_id = ?", [seasonId]);
     await db.query("DELETE FROM season WHERE id = ?", [other]);
   });
 
